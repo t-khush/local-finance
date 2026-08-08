@@ -1,0 +1,35 @@
+name: local-finance
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: local-finance:local
+    ports:
+      - '${APP_BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-8088}:8088'
+    environment:
+      APP_DATA_DIR: /data
+      APP_PORT: 8088
+      QUOTE_PROVIDER: '${QUOTE_PROVIDER:-yahoo}'
+      FINNHUB_API_KEY: '${FINNHUB_API_KEY:-}'
+      DAILY_PRICE_REFRESH: '${DAILY_PRICE_REFRESH:-true}'
+      DAILY_PRICE_REFRESH_HOUR: '${DAILY_PRICE_REFRESH_HOUR:-22}'
+    volumes:
+      - finance-data:/data
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'python',
+          '-c',
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/api/health')",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+
+volumes:
+  finance-data:

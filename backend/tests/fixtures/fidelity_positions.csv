@@ -1,0 +1,2 @@
+Account number,Account name,Symbol,Description,Quantity,Last price,Current value,Cost basis total,Type
+SYNTHETIC,Example Brokerage,VTI,VANGUARD TOTAL STOCK MARKET ETF,2,$100.00,$200.00,$150.00,Cash
