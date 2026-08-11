@@ -67,8 +67,15 @@ export function WealthHistoryChart({ points }: { points: HistoryPoint[] }) {
           label: context => money.format(Number(context.parsed.y)),
           afterLabel: context => {
             const point = points[context.dataIndex];
+            const source = point.source === 'provisional'
+              ? 'Estimate using the latest statement holdings and Yahoo closing prices'
+              : point.source === 'reconstructed'
+                ? 'Calculated from confirmed statement activity and Yahoo closing prices'
+                : point.source === 'estimated'
+                  ? 'Estimate; imported activity did not fully explain the next statement'
+                  : point.source;
             return point.complete
-              ? `${point.source} · complete account coverage`
+              ? `${source} · complete account coverage`
               : `${point.covered_accounts} of ${point.total_accounts} accounts included`;
           },
         },
@@ -108,11 +115,15 @@ export function WealthHistoryChart({ points }: { points: HistoryPoint[] }) {
               pointRadius: points.length < 16 ? 4 : 0,
               pointHoverRadius: 6,
               pointBackgroundColor: context =>
-                points[context.dataIndex]?.complete ? '#6d4aff' : '#afa8ba',
+                ['provisional', 'estimated'].includes(points[context.dataIndex]?.source)
+                  ? '#afa8ba'
+                  : points[context.dataIndex]?.complete ? '#6d4aff' : '#afa8ba',
               segment: {
                 borderDash: (context: ScriptableLineSegmentContext) =>
                   points[context.p0DataIndex]?.complete &&
-                  points[context.p1DataIndex]?.complete
+                  points[context.p1DataIndex]?.complete &&
+                  !['provisional', 'estimated'].includes(points[context.p0DataIndex]?.source) &&
+                  !['provisional', 'estimated'].includes(points[context.p1DataIndex]?.source)
                     ? undefined
                     : [7, 7],
               },

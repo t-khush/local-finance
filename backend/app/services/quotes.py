@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Protocol
 
@@ -28,6 +28,15 @@ class Quote:
     price: Decimal
     timestamp: int
     provider: str
+
+
+@dataclass(frozen=True)
+class HistoricalPrice:
+    symbol: str
+    price_date: str
+    price: Decimal
+    timestamp: int
+    provider: str = "yahoo"
 
 
 class QuoteProvider(Protocol):
@@ -132,6 +141,75 @@ async def fetch_quotes(symbols: list[str]) -> tuple[list[Quote], list[dict]]:
         [value for value in values if isinstance(value, Quote)],
         [value for value in values if isinstance(value, dict)],
     )
+
+
+async def fetch_historical_prices(
+    symbols: list[str], start_date: str, end_date: str
+) -> tuple[list[HistoricalPrice], list[dict]]:
+    """Fetch unadjusted daily closes from Yahoo for an inclusive date range."""
+    start = date.fromisoformat(start_date)
+    end = date.fromisoformat(end_date)
+    if end < start or not symbols:
+        return [], []
+    period1 = int(datetime.combine(start, time.min, tzinfo=UTC).timestamp())
+    period2 = int(
+        datetime.combine(end + timedelta(days=1), time.min, tzinfo=UTC).timestamp()
+    )
+    semaphore = asyncio.Semaphore(4)
+
+    async def fetch_one(symbol: str) -> list[HistoricalPrice] | dict:
+        async with semaphore:
+            try:
+                async with httpx.AsyncClient(timeout=15) as client:
+                    response = await client.get(
+                        f"{YAHOO_CHART_URL}{to_yahoo_symbol(symbol)}",
+                        params={
+                            "interval": "1d",
+                            "period1": period1,
+                            "period2": period2,
+                            "events": "history",
+                        },
+                        headers={"User-Agent": "local-finance/0.1 (self-hosted)"},
+                    )
+                    response.raise_for_status()
+                    result = response.json().get("chart", {}).get("result") or []
+                if not result:
+                    raise ValueError("No historical prices returned")
+                timestamps = result[0].get("timestamp") or []
+                quote_groups = result[0].get("indicators", {}).get("quote") or []
+                closes = quote_groups[0].get("close") if quote_groups else []
+                prices = []
+                for timestamp, close in zip(timestamps, closes, strict=False):
+                    if close is None:
+                        continue
+                    price = Decimal(str(close))
+                    if price <= 0:
+                        continue
+                    current_date = quote_date(int(timestamp))
+                    if start_date <= current_date <= end_date:
+                        prices.append(
+                            HistoricalPrice(
+                                symbol=symbol,
+                                price_date=current_date,
+                                price=price,
+                                timestamp=int(timestamp),
+                            )
+                        )
+                if not prices:
+                    raise ValueError("No usable historical closes returned")
+                return prices
+            except Exception as error:
+                return {"symbol": symbol, "reason": str(error)}
+
+    results = await asyncio.gather(*(fetch_one(symbol) for symbol in symbols))
+    prices: list[HistoricalPrice] = []
+    errors: list[dict] = []
+    for result in results:
+        if isinstance(result, dict):
+            errors.append(result)
+        else:
+            prices.extend(result)
+    return prices, errors
 
 
 def quote_date(timestamp: int) -> str:

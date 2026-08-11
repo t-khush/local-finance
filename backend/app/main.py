@@ -47,6 +47,7 @@ from .services.portfolio import (
     list_holdings,
     list_imports,
     list_scenarios,
+    rebuild_account_history,
     refresh_prices,
     save_scenario,
     update_account,
@@ -203,13 +204,24 @@ async def post_import(
             status_code=400, detail="Fidelity and Schwab imports require CSV files."
         )
     try:
-        return import_statement(
+        result = import_statement(
             account_id,
             provider,
             statement.filename or "statement",
             await statement.read(),
             statement_date,
         )
+        try:
+            result["history_backfill"] = await rebuild_account_history(
+                account_id, result["id"]
+            )
+        except Exception as error:
+            result["history_backfill"] = {
+                "status": "partial",
+                "point_count": 0,
+                "errors": [{"symbol": "history", "reason": str(error)}],
+            }
+        return result
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except (StatementParseError, UnicodeDecodeError, ValueError) as error:
@@ -247,13 +259,24 @@ async def post_account_from_statement(
             tax_treatment=tax_treatment,
             currency="USD",
         )
-        return create_account_with_statement(
+        result = create_account_with_statement(
             payload,
             provider,
             filename,
             await statement.read(),
             statement_date,
         )
+        try:
+            result["import"]["history_backfill"] = await rebuild_account_history(
+                result["account"]["id"], result["import"]["id"]
+            )
+        except Exception as error:
+            result["import"]["history_backfill"] = {
+                "status": "partial",
+                "point_count": 0,
+                "errors": [{"symbol": "history", "reason": str(error)}],
+            }
+        return result
     except (StatementParseError, UnicodeDecodeError, ValueError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 

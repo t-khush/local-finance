@@ -1,10 +1,13 @@
-from datetime import date
+import asyncio
+from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 from backend.app.config import settings
 from backend.app.db import connect, initialize
+from backend.app.parsers.common import ParsedStatement, Position, StatementActivity
 from backend.app.schemas import (
     AccountCreate,
     AccountUpdate,
@@ -24,8 +27,10 @@ from backend.app.services.portfolio import (
     import_statement,
     list_accounts,
     list_imports,
+    rebuild_account_history,
     update_account,
 )
+from backend.app.services.quotes import HistoricalPrice
 from backend.app.services.transactions import (
     create_manual_transaction,
     delete_manual_transaction,
@@ -380,3 +385,193 @@ def test_invalid_statement_does_not_leave_an_empty_account_or_upload():
 
     assert list_accounts() == []
     assert list(settings.upload_dir.iterdir()) == []
+
+
+def test_statement_activity_reconciles_then_reports_authoritative_adjustment():
+    brokerage = account("Robinhood")
+    first = ParsedStatement(
+        statement_date="2026-06-30",
+        period_start_date="2026-06-01",
+        positions=(
+            Position("ACME", "Acme", Decimal("10"), Decimal("10"), Decimal("100")),
+            Position(
+                "CASH-USD",
+                "Cash",
+                Decimal("50"),
+                Decimal("1"),
+                Decimal("50"),
+                asset_type="cash",
+            ),
+        ),
+        total_value=Decimal("150"),
+    )
+    import_statement(
+        brokerage["id"],
+        "robinhood",
+        "june.pdf",
+        b"june",
+        None,
+        first,
+    )
+    second = ParsedStatement(
+        statement_date="2026-07-31",
+        period_start_date="2026-07-01",
+        positions=(
+            Position("ACME", "Acme", Decimal("12"), Decimal("12"), Decimal("144")),
+            Position(
+                "CASH-USD",
+                "Cash",
+                Decimal("27"),
+                Decimal("1"),
+                Decimal("27"),
+                asset_type="cash",
+            ),
+        ),
+        activities=(
+            StatementActivity(
+                "2026-07-10",
+                "ACME",
+                "Acme",
+                "Buy",
+                quantity_delta=Decimal("2"),
+                cash_delta=Decimal("-24"),
+                price=Decimal("12"),
+            ),
+            StatementActivity(
+                "2026-07-20",
+                "ACME",
+                "Dividend",
+                "CDIV",
+                cash_delta=Decimal("1"),
+            ),
+        ),
+        total_value=Decimal("171"),
+    )
+    july = import_statement(
+        brokerage["id"],
+        "robinhood",
+        "july.pdf",
+        b"july",
+        None,
+        second,
+    )
+    assert july["reconciliation"]["status"] == "reconciled"
+    assert july["reconciliation"]["difference_count"] == 0
+
+    corrected = ParsedStatement(
+        statement_date="2026-08-31",
+        positions=(
+            Position("ACME", "Acme", Decimal("13"), Decimal("12"), Decimal("156")),
+            Position(
+                "CASH-USD",
+                "Cash",
+                Decimal("27"),
+                Decimal("1"),
+                Decimal("27"),
+                asset_type="cash",
+            ),
+        ),
+        activities=(),
+        total_value=Decimal("183"),
+    )
+    august = import_statement(
+        brokerage["id"],
+        "robinhood",
+        "august.pdf",
+        b"august",
+        None,
+        corrected,
+    )
+    assert august["reconciliation"]["status"] == "anchor_only"
+    assert august["reconciliation"]["difference_count"] == 1
+    assert august["reconciliation"]["quantity_differences"][0]["adjustment"] == 1
+    assert history(brokerage["id"])["points"][-1]["value"] == 183
+
+
+def test_rebuilds_finalized_and_provisional_daily_history(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    brokerage = account("Robinhood")
+    today = date.today()
+    first_date = (today - timedelta(days=8)).isoformat()
+    second_date = (today - timedelta(days=3)).isoformat()
+    first = ParsedStatement(
+        statement_date=first_date,
+        positions=(
+            Position("ACME", "Acme", Decimal("10"), Decimal("10"), Decimal("100")),
+            Position(
+                "CASH-USD",
+                "Cash",
+                Decimal("50"),
+                Decimal("1"),
+                Decimal("50"),
+                asset_type="cash",
+            ),
+        ),
+        total_value=Decimal("150"),
+    )
+    import_statement(
+        brokerage["id"], "robinhood", "one.pdf", b"one", None, first
+    )
+    # A trade on the prior statement date can settle into the next statement's
+    # activity ledger, so it must be carried into the following day.
+    trade_date = first_date
+    second = ParsedStatement(
+        statement_date=second_date,
+        positions=(
+            Position("ACME", "Acme", Decimal("12"), Decimal("12"), Decimal("144")),
+            Position(
+                "CASH-USD",
+                "Cash",
+                Decimal("26"),
+                Decimal("1"),
+                Decimal("26"),
+                asset_type="cash",
+            ),
+        ),
+        activities=(
+            StatementActivity(
+                trade_date,
+                "ACME",
+                "Acme",
+                "Buy",
+                quantity_delta=Decimal("2"),
+                cash_delta=Decimal("-24"),
+                price=Decimal("12"),
+            ),
+        ),
+        total_value=Decimal("170"),
+    )
+    imported = import_statement(
+        brokerage["id"], "robinhood", "two.pdf", b"two", None, second
+    )
+
+    async def fake_history(symbols: list[str], start: str, end: str):
+        assert symbols == ["ACME"]
+        values = []
+        current = date.fromisoformat(start)
+        while current <= date.fromisoformat(end):
+            if current.weekday() < 5:
+                values.append(
+                    HistoricalPrice(
+                        "ACME",
+                        current.isoformat(),
+                        Decimal("11"),
+                        1_700_000_000 + len(values),
+                    )
+                )
+            current += timedelta(days=1)
+        return values, []
+
+    monkeypatch.setattr(
+        "backend.app.services.portfolio.fetch_historical_prices", fake_history
+    )
+    result = asyncio.run(rebuild_account_history(brokerage["id"], imported["id"]))
+
+    points = history(brokerage["id"])["points"]
+    assert result["status"] == "ready"
+    assert any(point["source"] == "reconstructed" for point in points)
+    assert any(point["source"] == "provisional" for point in points)
+    statement_point = next(point for point in points if point["date"] == second_date)
+    assert statement_point["source"] == "statement"
+    assert statement_point["value"] == 170

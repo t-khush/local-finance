@@ -24,10 +24,26 @@ class Position:
 
 
 @dataclass(frozen=True)
+class StatementActivity:
+    activity_date: str
+    symbol: str | None
+    name: str
+    action: str
+    quantity_delta: Decimal = Decimal(0)
+    cash_delta: Decimal = Decimal(0)
+    price: Decimal | None = None
+    asset_type: str = "security"
+    settlement_date: str | None = None
+    raw_text: str = ""
+
+
+@dataclass(frozen=True)
 class ParsedStatement:
     statement_date: str
     positions: tuple[Position, ...]
     total_value: Decimal
+    period_start_date: str | None = None
+    activities: tuple[StatementActivity, ...] = ()
     source_account_name: str | None = None
     extracted_text: str | None = None
 

@@ -62,7 +62,48 @@ export type ImportRecord = {
   statement_date: string;
   source_file_name: string;
   total_value: number;
+  period_start_date: string | null;
+  activity_count: number;
+  reconciliation: ImportReconciliation | null;
+  history_status: 'pending' | 'ready' | 'partial';
   imported_at: string;
+};
+
+export type ImportReconciliation = {
+  status: 'initial_anchor' | 'reconciled' | 'reconciled_with_adjustments' | 'anchor_only';
+  statement_authoritative: boolean;
+  previous_statement_date: string | null;
+  activity_count: number;
+  difference_count: number;
+  quantity_differences: Array<{
+    symbol: string;
+    calculated_quantity: number;
+    statement_quantity: number;
+    adjustment: number;
+  }>;
+  cash_difference: number;
+  message: string;
+};
+
+export type HistoryBackfill = {
+  status: 'ready' | 'partial' | 'no_statements' | 'not_investment_account';
+  point_count: number;
+  finalized_count?: number;
+  provisional_count?: number;
+  historical_price_count?: number;
+  errors: Array<{ symbol: string; reason: string }>;
+};
+
+export type StatementImportResult = {
+  id: string;
+  account_id: string;
+  provider: string;
+  statement_date: string;
+  position_count: number;
+  total_value: number;
+  activity_count: number;
+  reconciliation: ImportReconciliation;
+  history_backfill: HistoryBackfill;
 };
 
 export type Transaction = {

@@ -49,6 +49,8 @@ import type {
   Dashboard,
   History,
   Holding,
+  ImportReconciliation,
+  StatementImportResult,
   ImportRecord,
   Projection,
   SimpleFinAccount,
@@ -76,6 +78,19 @@ const sharePercent = new Intl.NumberFormat('en-US', {
   style: 'percent',
   maximumFractionDigits: 1,
 });
+const statementDate = (value: string) => new Intl.DateTimeFormat('en-US', {
+  month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC',
+}).format(new Date(`${value}T00:00:00Z`));
+const explainReconciliation = (result: ImportReconciliation | null) => {
+  if (!result) return 'Statement saved as an exact account value.';
+  if (result.status === 'initial_anchor') {
+    return 'Saved as the first exact statement value for this account.';
+  }
+  if (result.difference_count) {
+    return `The imported activity did not fully explain the new statement. Local Finance used the statement's reported holdings and cash and adjusted ${result.difference_count} difference${result.difference_count === 1 ? '' : 's'}.`;
+  }
+  return `Matched ${result.activity_count} statement entries to the reported holdings and cash. No differences found.`;
+};
 
 const investmentTypes = new Set([
   'taxable_brokerage',
@@ -180,6 +195,26 @@ function StatementFileDrop({
           <small>{file ? 'Ready to import' : `or drag and drop ${format}`}</small>
         </span>
       </span>
+    </label>
+  );
+}
+
+function StatementDateField({
+  provider,
+  value,
+  onChange,
+}: {
+  provider: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <label>
+      Statement date
+      {provider === 'robinhood'
+        ? <span className="detected-date">Detected from PDF</span>
+        : <input type="date" value={value} onChange={event => onChange(event.target.value)} />}
+      <small>{provider === 'robinhood' ? 'The PDF statement period supplies the exact date' : 'Used if the export does not contain a date'}</small>
     </label>
   );
 }
@@ -608,6 +643,7 @@ function Investments({ accounts, holdings, imports, initialFilter, initialImport
   const [uploading, setUploading] = useState(false);
   const [filter, setFilter] = useState(initialFilter);
   const [showImport, setShowImport] = useState(initialImportOpen);
+  const [lastImport, setLastImport] = useState<StatementImportResult | null>(null);
   useEffect(() => { if (!accountId && accounts[0]) setAccountId(accounts[0].id); }, [accountId, accounts]);
   useEffect(() => {
     setFilter(initialFilter);
@@ -633,9 +669,17 @@ function Investments({ accounts, holdings, imports, initialFilter, initialImport
       body.set('provider', provider);
       body.set('statement_date', date);
       body.set('statement', file);
-      const result = await api.upload<{ position_count: number; total_value: number; statement_date: string }>('/api/imports', body);
+      const result = await api.upload<StatementImportResult>('/api/imports', body);
       setFile(null);
-      await onImported(`Imported ${result.position_count} positions totaling ${money.format(result.total_value)} as of ${result.statement_date}.`);
+      setLastImport(result);
+      const estimatedDays = result.history_backfill.provisional_count ?? 0;
+      const historyMessage = result.history_backfill.point_count
+        ? ` Calculated ${result.history_backfill.point_count} daily account values.${estimatedDays ? ` ${estimatedDays} dates after ${statementDate(result.statement_date)} are estimates using those holdings and Yahoo closing prices; the next statement may revise them.` : ''}`
+        : '';
+      const pricingWarning = result.history_backfill.errors.length
+        ? ` ${result.history_backfill.errors.length} ticker${result.history_backfill.errors.length === 1 ? '' : 's'} could not be priced and kept a statement or trade value.`
+        : '';
+      await onImported(`Imported ${result.position_count} positions and ${result.activity_count} statement entries totaling ${money.format(result.total_value)} as of ${result.statement_date}. ${explainReconciliation(result.reconciliation)}${historyMessage}${pricingWarning}`);
       setShowImport(false);
     } catch (uploadError) {
       onError(uploadError instanceof Error ? uploadError.message : String(uploadError));
@@ -649,18 +693,32 @@ function Investments({ accounts, holdings, imports, initialFilter, initialImport
       {showImport && (
         <section className="panel import-panel">
           <div className="panel-heading split">
-            <div><p className="eyebrow">Monthly workflow</p><h2>Import a brokerage statement</h2><p>Original files and extracted Robinhood text are retained only in your local data volume.</p></div>
+            <div><p className="eyebrow">Monthly workflow</p><h2>Import a brokerage statement</h2><p>Statements are authoritative. Robinhood activity reconstructs daily holdings while Yahoo supplies historical closing prices.</p></div>
             <button className="icon-button" onClick={() => setShowImport(false)} aria-label="Close statement importer"><X size={18} /></button>
           </div>
           {accounts.length ? (
             <form className="import-form" onSubmit={upload}>
               <label>Brokerage<select value={provider} onChange={event => { const nextProvider = event.target.value; setProvider(nextProvider); setAccountId(matchingBrokerageAccount(accounts, nextProvider)); setFile(null); }}><option value="robinhood">Robinhood PDF</option><option value="fidelity">Fidelity CSV</option><option value="schwab">Schwab CSV</option></select></label>
               <label>Account<select value={accountId} onChange={event => setAccountId(event.target.value)}>{accounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
-              <label>Statement date<input type="date" value={date} onChange={event => setDate(event.target.value)} disabled={provider === 'robinhood'} /><small>{provider === 'robinhood' ? 'Read directly from the PDF' : 'Used if the export does not contain a date'}</small></label>
+              <StatementDateField provider={provider} value={date} onChange={setDate} />
               <StatementFileDrop provider={provider} file={file} onFile={nextFile => { onError(''); setFile(nextFile); }} onRejected={message => { setFile(null); onError(message); }} />
               <button className="button primary" disabled={!file || uploading}>{uploading ? <RefreshCw className="spin" size={17} /> : <FileUp size={17} />} Import statement</button>
             </form>
           ) : <EmptyState title="Create an investment account first" description="Add a taxable brokerage, IRA, or 401(k), then return here to import its statement." />}
+        </section>
+      )}
+
+      {lastImport && (
+        <section className={`reconciliation-banner${lastImport.reconciliation.difference_count ? ' adjusted' : ''}`}>
+          <ShieldCheck size={21} />
+          <div>
+            <strong>{lastImport.reconciliation.difference_count ? 'Statement values used to correct differences' : 'Statement matched'}</strong>
+            <span>{explainReconciliation(lastImport.reconciliation)}</span>
+            <small>{lastImport.history_backfill.point_count} daily account values calculated. {lastImport.history_backfill.provisional_count ?? 0} dates after {statementDate(lastImport.statement_date)} are estimates using those holdings and Yahoo closing prices. Your next statement will confirm or revise them.</small>
+            {lastImport.reconciliation.quantity_differences.length > 0 && <ul>{lastImport.reconciliation.quantity_differences.slice(0, 5).map(item => <li key={item.symbol}><b>{item.symbol}</b>: calculated {item.calculated_quantity.toLocaleString()}, statement {item.statement_quantity.toLocaleString()}</li>)}</ul>}
+            {Math.abs(lastImport.reconciliation.cash_difference) > 0.02 && <small>Cash reconciliation adjustment: {money.format(lastImport.reconciliation.cash_difference)}</small>}
+          </div>
+          <button className="icon-button" onClick={() => setLastImport(null)} aria-label="Dismiss reconciliation result"><X size={17} /></button>
         </section>
       )}
 
@@ -677,7 +735,7 @@ function Investments({ accounts, holdings, imports, initialFilter, initialImport
 
       <section className="panel">
         <div className="panel-heading"><p className="eyebrow">Audit trail</p><h2>Statement history</h2></div>
-        {visibleImports.length ? <div className="import-history">{visibleImports.map(item => <div key={item.id}><div className="file-badge"><FileUp size={18} /></div><div><strong>{item.account_name}</strong><span>{item.provider} · {item.source_file_name}</span></div><span>{item.statement_date}</span><strong>{money.format(item.total_value)}</strong></div>)}</div> : <EmptyState title="No statements yet" description="Every successful import will appear here with its original date and total." />}
+        {visibleImports.length ? <div className="import-history">{visibleImports.map(item => <div key={item.id}><div className="file-badge"><FileUp size={18} /></div><div><strong>{item.account_name}</strong><span>{item.provider} · {item.source_file_name}</span><small>{explainReconciliation(item.reconciliation)}</small></div><span>{item.statement_date}</span><strong>{money.format(item.total_value)}</strong></div>)}</div> : <EmptyState title="No statements yet" description="Every successful import will appear here with its original date, reconciliation, and total." />}
       </section>
     </div>
   );
@@ -948,7 +1006,7 @@ function AccountModal({ onClose, onCreated }: { onClose: () => void; onCreated: 
 
   const title = method === 'choose' ? 'Add an account' : method === 'manual' ? 'Enter it manually' : method === 'upload' ? 'Upload a statement' : 'Link a bank or card';
   const description = method === 'choose' ? 'Choose how you want to bring this account into Local Finance.' : method === 'manual' ? 'Add a current balance now and update it whenever you like.' : method === 'upload' ? 'Create the investment account and import its first statement together.' : 'Connect directly through SimpleFIN and choose the accounts you want to track.';
-  return <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}><section className="modal account-modal"><button className="modal-close" onClick={onClose} aria-label="Close"><X /></button>{method !== 'choose' && <button className="modal-back" onClick={() => chooseMethod('choose')} aria-label="Back to account methods"><ArrowLeft size={16} /></button>}<div className="panel-heading"><p className="eyebrow">Build your balance sheet</p><h2>{title}</h2><p>{description}</p></div>{modalError && <div className="inline-error">{modalError}</div>}{method === 'choose' && <div className="add-methods"><button onClick={() => chooseMethod('upload')}><span><FileUp /></span><strong>Upload a statement</strong><small>Robinhood PDF or Fidelity and Schwab CSV</small><ChevronRight /></button><button onClick={() => chooseMethod('link')}><span><Link2 /></span><strong>Link bank or card</strong><small>Connect North American accounts through SimpleFIN</small><ChevronRight /></button><button onClick={() => chooseMethod('manual')}><span><Plus /></span><strong>Enter manually</strong><small>Investments, property, loans, and custom balances</small><ChevronRight /></button></div>}{method === 'manual' && <form onSubmit={manualSubmit} className="modal-form"><label>Account name<input required value={name} onChange={event => setName(event.target.value)} placeholder="Fidelity Roth IRA" autoFocus /></label><label>Institution<input value={institution} onChange={event => setInstitution(event.target.value)} placeholder="Fidelity" /></label><label>Account type<AccountTypeSelect value={accountType} onChange={typeChanged} /></label><div className="two-columns"><label>Current balance<input type="number" min="0" step="0.01" value={balance} onChange={event => setBalance(event.target.value)} placeholder="0.00" /></label><label>As of<input type="date" value={date} onChange={event => setDate(event.target.value)} /></label></div><button className="button primary full" disabled={saving}>{saving ? <RefreshCw className="spin" size={17} /> : <Plus size={17} />} Add account</button></form>}{method === 'upload' && <form onSubmit={uploadSubmit} className="modal-form"><div className="two-columns"><label>Brokerage<select value={provider} onChange={event => providerChanged(event.target.value)}><option value="fidelity">Fidelity CSV</option><option value="robinhood">Robinhood PDF</option><option value="schwab">Schwab CSV</option></select></label><label>Account type<select value={accountType} onChange={event => typeChanged(event.target.value)}><option value="taxable_brokerage">Taxable brokerage</option><option value="roth_ira">Roth IRA</option><option value="traditional_ira">Traditional IRA</option><option value="401k">401(k)</option></select></label></div><label>Account name<input required value={name} onChange={event => setName(event.target.value)} /></label><label>Institution<input value={institution} onChange={event => setInstitution(event.target.value)} /></label><label>Statement date<input type="date" value={date} disabled={provider === 'robinhood'} onChange={event => setDate(event.target.value)} /><small>{provider === 'robinhood' ? 'Read directly from the PDF' : 'Used when the export filename does not include a date'}</small></label><StatementFileDrop provider={provider} file={file} onFile={nextFile => { setModalError(null); setFile(nextFile); }} onRejected={message => { setFile(null); setModalError(message); }} modal /><button className="button primary full" disabled={saving || !file}>{saving ? <RefreshCw className="spin" size={17} /> : <FileUp size={17} />} Add account and import</button></form>}{method === 'link' && <div className="modal-form bank-onboarding">{saving && simpleFinStatus === null ? <div className="loading"><RefreshCw className="spin" /> Checking SimpleFIN…</div> : !simpleFinStatus?.configured ? <form className="connection-form" onSubmit={setupSimpleFin}><label>One-time setup token<input type="password" autoComplete="off" value={simpleFinToken} onChange={event => setSimpleFinToken(event.target.value)} placeholder="Paste the token from SimpleFIN Bridge" /></label><button className="button primary full" disabled={saving || !simpleFinToken.trim()}>{saving ? <RefreshCw className="spin" size={17} /> : <Link2 size={17} />} Connect SimpleFIN</button><a href="https://bridge.simplefin.org/" target="_blank" rel="noreferrer">Get a setup token from SimpleFIN Bridge</a></form> : <><div className="connection-status connected"><i />{simpleFinStatus.message}</div>{remoteAccounts.length ? <><div className="discovered-accounts compact">{remoteAccounts.map(account => <label className={`discovered-account ${account.linked ? 'linked' : ''}`} key={account.external_id}><input type="checkbox" disabled={account.linked} checked={account.linked || Boolean(selectedRemote[account.external_id])} onChange={event => setSelectedRemote(current => ({ ...current, [account.external_id]: event.target.checked }))} /><span><strong>{account.name}</strong><small>{account.institution} · {money.format(account.balance)}</small></span><select aria-label={`Account type for ${account.name}`} disabled={account.linked} value={remoteTypes[account.external_id] ?? 'checking'} onChange={event => setRemoteTypes(current => ({ ...current, [account.external_id]: event.target.value }))}><option value="checking">Checking</option><option value="savings">Savings</option><option value="credit_card">Credit card</option><option value="other">Other asset</option></select>{account.linked && <em>Linked</em>}</label>)}</div><button className="button primary full" disabled={saving || !remoteAccounts.some(account => selectedRemote[account.external_id] && !account.linked)} onClick={() => void linkSimpleFin()}><Link2 size={17} /> Link selected accounts</button></> : <EmptyState title="No accounts found" description="Add an institution in SimpleFIN Bridge, then return here to discover it." />}</>}</div>}</section></div>;
+  return <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}><section className="modal account-modal"><button className="modal-close" onClick={onClose} aria-label="Close"><X /></button>{method !== 'choose' && <button className="modal-back" onClick={() => chooseMethod('choose')} aria-label="Back to account methods"><ArrowLeft size={16} /></button>}<div className="panel-heading"><p className="eyebrow">Build your balance sheet</p><h2>{title}</h2><p>{description}</p></div>{modalError && <div className="inline-error">{modalError}</div>}{method === 'choose' && <div className="add-methods"><button onClick={() => chooseMethod('upload')}><span><FileUp /></span><strong>Upload a statement</strong><small>Robinhood PDF or Fidelity and Schwab CSV</small><ChevronRight /></button><button onClick={() => chooseMethod('link')}><span><Link2 /></span><strong>Link bank or card</strong><small>Connect North American accounts through SimpleFIN</small><ChevronRight /></button><button onClick={() => chooseMethod('manual')}><span><Plus /></span><strong>Enter manually</strong><small>Investments, property, loans, and custom balances</small><ChevronRight /></button></div>}{method === 'manual' && <form onSubmit={manualSubmit} className="modal-form"><label>Account name<input required value={name} onChange={event => setName(event.target.value)} placeholder="Fidelity Roth IRA" autoFocus /></label><label>Institution<input value={institution} onChange={event => setInstitution(event.target.value)} placeholder="Fidelity" /></label><label>Account type<AccountTypeSelect value={accountType} onChange={typeChanged} /></label><div className="two-columns"><label>Current balance<input type="number" min="0" step="0.01" value={balance} onChange={event => setBalance(event.target.value)} placeholder="0.00" /></label><label>As of<input type="date" value={date} onChange={event => setDate(event.target.value)} /></label></div><button className="button primary full" disabled={saving}>{saving ? <RefreshCw className="spin" size={17} /> : <Plus size={17} />} Add account</button></form>}{method === 'upload' && <form onSubmit={uploadSubmit} className="modal-form"><div className="two-columns"><label>Brokerage<select value={provider} onChange={event => providerChanged(event.target.value)}><option value="fidelity">Fidelity CSV</option><option value="robinhood">Robinhood PDF</option><option value="schwab">Schwab CSV</option></select></label><label>Account type<select value={accountType} onChange={event => typeChanged(event.target.value)}><option value="taxable_brokerage">Taxable brokerage</option><option value="roth_ira">Roth IRA</option><option value="traditional_ira">Traditional IRA</option><option value="401k">401(k)</option></select></label></div><label>Account name<input required value={name} onChange={event => setName(event.target.value)} /></label><label>Institution<input value={institution} onChange={event => setInstitution(event.target.value)} /></label><StatementDateField provider={provider} value={date} onChange={setDate} /><StatementFileDrop provider={provider} file={file} onFile={nextFile => { setModalError(null); setFile(nextFile); }} onRejected={message => { setFile(null); setModalError(message); }} modal /><button className="button primary full" disabled={saving || !file}>{saving ? <RefreshCw className="spin" size={17} /> : <FileUp size={17} />} Add account and import</button></form>}{method === 'link' && <div className="modal-form bank-onboarding">{saving && simpleFinStatus === null ? <div className="loading"><RefreshCw className="spin" /> Checking SimpleFIN…</div> : !simpleFinStatus?.configured ? <form className="connection-form" onSubmit={setupSimpleFin}><label>One-time setup token<input type="password" autoComplete="off" value={simpleFinToken} onChange={event => setSimpleFinToken(event.target.value)} placeholder="Paste the token from SimpleFIN Bridge" /></label><button className="button primary full" disabled={saving || !simpleFinToken.trim()}>{saving ? <RefreshCw className="spin" size={17} /> : <Link2 size={17} />} Connect SimpleFIN</button><a href="https://bridge.simplefin.org/" target="_blank" rel="noreferrer">Get a setup token from SimpleFIN Bridge</a></form> : <><div className="connection-status connected"><i />{simpleFinStatus.message}</div>{remoteAccounts.length ? <><div className="discovered-accounts compact">{remoteAccounts.map(account => <label className={`discovered-account ${account.linked ? 'linked' : ''}`} key={account.external_id}><input type="checkbox" disabled={account.linked} checked={account.linked || Boolean(selectedRemote[account.external_id])} onChange={event => setSelectedRemote(current => ({ ...current, [account.external_id]: event.target.checked }))} /><span><strong>{account.name}</strong><small>{account.institution} · {money.format(account.balance)}</small></span><select aria-label={`Account type for ${account.name}`} disabled={account.linked} value={remoteTypes[account.external_id] ?? 'checking'} onChange={event => setRemoteTypes(current => ({ ...current, [account.external_id]: event.target.value }))}><option value="checking">Checking</option><option value="savings">Savings</option><option value="credit_card">Credit card</option><option value="other">Other asset</option></select>{account.linked && <em>Linked</em>}</label>)}</div><button className="button primary full" disabled={saving || !remoteAccounts.some(account => selectedRemote[account.external_id] && !account.linked)} onClick={() => void linkSimpleFin()}><Link2 size={17} /> Link selected accounts</button></> : <EmptyState title="No accounts found" description="Add an institution in SimpleFIN Bridge, then return here to discover it." />}</>}</div>}</section></div>;
 }
 
 function AccountTypeSelect({ value, onChange }: { value: string; onChange: (value: string) => void }) {

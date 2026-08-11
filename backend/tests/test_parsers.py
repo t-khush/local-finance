@@ -52,6 +52,47 @@ def test_strips_robinhood_page_headers_with_scrambled_text_order():
     assert statement.positions[1].name == "Second Holding"
 
 
+def test_parses_robinhood_trade_dividend_and_split_activity():
+    statement = parse_robinhood_text(
+        """
+        07/01/2026 to 07/31/2026
+        Portfolio Summary
+        Securities Held in Account Sym/Cusip Acct Type Qty Price Mkt Value
+        Est. Dividend Yield % of Total Portfolio
+        Acme Incorporated Estimated Yield: 0.00% ACME Margin 7 $11.00
+        $77.00 $0.00 77.00%
+        Total Securities $77.00
+        Brokerage Cash Balance $23.00
+        Total Priced Portfolio $100.00
+        Account Activity
+        Description Symbol Acct Type Transaction Date Qty Price Debit Credit
+        Acme Incorporated
+        CUSIP: 000000000 ACME Margin Buy 07/03/2026 2 $10.00000 $20.00
+        Cash Div: R/D 2026-07-01 P/D 2026-07-08 - 5 shares at 0.2 ACME Margin CDIV 07/08/2026 $1.00
+        Acme Incorporated
+        CUSIP: 000000000 Margin SPL 07/15/2026 5
+        AAPL 07/17/2026 Call $200.00 AAPL Margin BTO 07/10/2026 1 $2.00000 $200.04
+        AAPL 07/17/2026 Call $200.00 AAPL Margin STC 07/10/2026 1 $2.10000 $209.94
+        """
+    )
+
+    assert statement.period_start_date == "2026-07-01"
+    assert [activity.action for activity in statement.activities] == [
+        "Buy",
+        "CDIV",
+        "SPL",
+        "BTO",
+        "STC",
+    ]
+    assert statement.activities[0].quantity_delta == Decimal("2")
+    assert statement.activities[0].cash_delta == Decimal("-20")
+    assert statement.activities[2].symbol == "ACME"
+    assert statement.activities[2].quantity_delta == Decimal("5")
+    assert sum(activity.cash_delta for activity in statement.activities) == Decimal(
+        "-9.10"
+    )
+
+
 def test_parses_fidelity_cash_security_and_short_option():
     statement = parse_fidelity_csv(
         """Account number,Account name,Symbol,Description,Quantity,Last price,Current value,Cost basis total,Type

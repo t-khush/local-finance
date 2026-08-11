@@ -80,9 +80,10 @@ or personal holdings.
    Brokerage, Fidelity Brokerage, Fidelity Roth IRA, Fidelity 401(k), and
    Schwab Brokerage.
 3. Repeat statement imports monthly from **Investments**. Each statement becomes
-   a dated, permanent account snapshot.
+   an exact, dated account value. Robinhood statements also rebuild the daily
+   values between statements from confirmed activity and historical prices.
 4. Select an individual account—or all accounts—from the Overview chart.
-5. Refresh prices to create the latest market snapshot.
+5. Refresh prices to value the latest known holdings with end-of-day quotes.
 6. Open **Transactions → Add transaction** to record a purchase, payment, or
    deposit for budgeting without changing account balances or net worth.
 
@@ -122,9 +123,17 @@ Upload the original selectable-text monthly-statement PDF. Local Finance:
 
 1. Saves the PDF locally.
 2. Extracts every page into a neighboring text file locally.
-3. Parses the Portfolio Summary.
-4. Reconciles every holding and cash against statement totals before storing
-   anything.
+3. Parses the Portfolio Summary plus dated stock trades, option activity,
+   dividends, and split allocations.
+4. Replays statement activity from the prior statement using trade dates.
+5. Downloads historical Yahoo closing prices to calculate daily account values.
+6. Reconciles the calculated holdings and cash to the new statement. The
+   statement always wins, and any differences are shown in the import result.
+
+Dates after the latest statement are estimates: Local Finance holds the latest
+confirmed quantities constant and applies each day's Yahoo closing prices. The
+next statement confirms or revises those dates using the actual intervening
+activity.
 
 Image-only PDFs need local OCR before import.
 
@@ -133,6 +142,11 @@ Image-only PDFs need local OCR before import.
 Export one account at a time. Account numbers are ignored. Account name is used
 only as import metadata; the destination account you select controls ownership.
 Money-market rows become `CASH-USD`. Options and negative positions are retained.
+
+The Fidelity positions CSV is a dated holdings snapshot, not transaction
+history. It provides an exact value on the export date and estimated daily
+values afterward, but it cannot reconstruct quantity changes between exports.
+That requires a future Fidelity statement or transaction-history parser.
 
 Employer retirement plans sometimes export CUSIPs instead of public tickers.
 Local Finance recognizes those identifiers, retains their statement values, and
@@ -143,6 +157,11 @@ A future mapping feature can attach publicly available fund proxies.
 
 The parser handles Schwab's preamble, cash rows, market values, cost basis, and
 Positions Total reconciliation. It reads the export's “as of” date when present.
+
+Like Fidelity, the current Schwab positions CSV does not contain buys and sells.
+Daily values after the export assume quantities remain unchanged; accurate
+between-statement reconstruction requires a future statement or transaction
+history parser.
 
 ## Direct bank and credit-card connection
 
@@ -183,8 +202,9 @@ QUOTE_PROVIDER=finnhub
 FINNHUB_API_KEY=your-key
 ```
 
-Quotes are cached permanently as daily price observations. Original statement
-prices and values are never overwritten.
+Quotes are cached permanently as daily price observations. Robinhood imports
+also request historical closes for between-statement reconstruction. Original
+statement prices and values are never overwritten.
 
 ## Development
 

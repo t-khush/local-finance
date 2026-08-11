@@ -47,7 +47,11 @@ CREATE TABLE IF NOT EXISTS imports (
     file_hash TEXT NOT NULL,
     total_value_minor INTEGER NOT NULL,
     imported_at TEXT NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1
+    active INTEGER NOT NULL DEFAULT 1,
+    period_start_date TEXT,
+    activity_count INTEGER NOT NULL DEFAULT 0,
+    reconciliation_json TEXT,
+    history_status TEXT NOT NULL DEFAULT 'pending'
 );
 
 CREATE TABLE IF NOT EXISTS position_snapshots (
@@ -83,6 +87,22 @@ CREATE TABLE IF NOT EXISTS security_prices (
     provider_timestamp INTEGER NOT NULL,
     fetched_at TEXT NOT NULL,
     UNIQUE(security_id, price_date, provider)
+);
+
+CREATE TABLE IF NOT EXISTS statement_activities (
+    id TEXT PRIMARY KEY,
+    import_id TEXT NOT NULL REFERENCES imports(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    activity_date TEXT NOT NULL,
+    settlement_date TEXT,
+    security_id TEXT REFERENCES securities(id),
+    action TEXT NOT NULL,
+    quantity_delta TEXT NOT NULL DEFAULT '0',
+    cash_delta_minor INTEGER NOT NULL DEFAULT 0,
+    price_micros INTEGER,
+    asset_type TEXT NOT NULL DEFAULT 'security',
+    description TEXT NOT NULL DEFAULT '',
+    raw_text TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS transactions (
@@ -121,6 +141,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_active_import_account_date
 ON imports(account_id, statement_date) WHERE active = 1;
 CREATE INDEX IF NOT EXISTS idx_positions_account
 ON position_snapshots(account_id, import_id);
+CREATE INDEX IF NOT EXISTS idx_statement_activities_import_date
+ON statement_activities(import_id, activity_date);
 CREATE INDEX IF NOT EXISTS idx_transactions_date
 ON transactions(transaction_date);
 """
@@ -139,15 +161,30 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
 def initialize(path: Path | None = None) -> None:
     with connect(path) as connection:
         connection.executescript(SCHEMA)
-        columns = {
+        account_columns = {
             row["name"]
             for row in connection.execute("PRAGMA table_info(accounts)").fetchall()
         }
-        if "monthly_reset" not in columns:
+        if "monthly_reset" not in account_columns:
             connection.execute(
                 """ALTER TABLE accounts
                    ADD COLUMN monthly_reset INTEGER NOT NULL DEFAULT 0"""
             )
+        import_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(imports)").fetchall()
+        }
+        import_migrations = {
+            "period_start_date": "TEXT",
+            "activity_count": "INTEGER NOT NULL DEFAULT 0",
+            "reconciliation_json": "TEXT",
+            "history_status": "TEXT NOT NULL DEFAULT 'pending'",
+        }
+        for column, definition in import_migrations.items():
+            if column not in import_columns:
+                connection.execute(
+                    f"ALTER TABLE imports ADD COLUMN {column} {definition}"
+                )
         # Transaction entries are a budgeting ledger, not account valuations.
         # Remove snapshots created by the previous coupled implementation so
         # source statements, provider syncs, and explicit balance updates are
