@@ -679,9 +679,7 @@ def list_holdings(account_id: str | None = None) -> list[dict]:
     return holdings
 
 
-def _anchor_state(
-    connection: sqlite3.Connection, import_id: str
-) -> dict[str, dict]:
+def _anchor_state(connection: sqlite3.Connection, import_id: str) -> dict[str, dict]:
     rows = connection.execute(
         """SELECT position.*, security.symbol, security.name
            FROM position_snapshots position

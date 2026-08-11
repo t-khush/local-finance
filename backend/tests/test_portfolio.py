@@ -510,9 +510,7 @@ def test_rebuilds_finalized_and_provisional_daily_history(
         ),
         total_value=Decimal("150"),
     )
-    import_statement(
-        brokerage["id"], "robinhood", "one.pdf", b"one", None, first
-    )
+    import_statement(brokerage["id"], "robinhood", "one.pdf", b"one", None, first)
     # A trade on the prior statement date can settle into the next statement's
     # activity ledger, so it must be carried into the following day.
     trade_date = first_date

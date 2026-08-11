@@ -168,9 +168,7 @@ def _parse_robinhood_activities(
                     quantity_delta=(
                         quantity if action in {"BTO", "BTC"} else -quantity
                     ),
-                    cash_delta=(
-                        -amount if action in {"BTO", "BTC"} else amount
-                    ),
+                    cash_delta=(-amount if action in {"BTO", "BTC"} else amount),
                     price=parse_decimal(option.group("price"), "option price"),
                     asset_type="option",
                     raw_text=line,
