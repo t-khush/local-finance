@@ -16,6 +16,8 @@ export type HistoryPoint = {
   date: string;
   value: number;
   source: string;
+  anchor_date?: string | null;
+  anchor_provider?: string | null;
   complete: boolean;
   covered_accounts: number;
   total_accounts: number;
@@ -27,6 +29,24 @@ export type History = {
   account_name?: string;
   account_count: number;
   points: HistoryPoint[];
+};
+
+export type BenchmarkPoint = {
+  date: string;
+  value: number;
+};
+
+export type BenchmarkHistory = {
+  symbol: 'SPY';
+  provider: 'yahoo';
+  price_type: 'adjusted_close';
+  points: BenchmarkPoint[];
+};
+
+export type BenchmarkComparisonPoint = {
+  date: string;
+  portfolio_growth: number;
+  benchmark_growth: number;
 };
 
 export type Dashboard = {
@@ -90,6 +110,7 @@ export type HistoryBackfill = {
   point_count: number;
   finalized_count?: number;
   provisional_count?: number;
+  projected_count?: number;
   historical_price_count?: number;
   errors: Array<{ symbol: string; reason: string }>;
 };
@@ -99,6 +120,7 @@ export type StatementImportResult = {
   account_id: string;
   provider: string;
   statement_date: string;
+  source_account_name?: string | null;
   position_count: number;
   total_value: number;
   activity_count: number;

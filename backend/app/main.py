@@ -37,6 +37,7 @@ from .services.bank_connections import (
 )
 from .services.portfolio import (
     add_manual_snapshot,
+    benchmark_history,
     create_account,
     create_account_with_statement,
     dashboard,
@@ -171,6 +172,26 @@ def get_history(account_id: str | None = None) -> dict:
         return history(account_id)
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@app.get("/api/investments/history")
+def get_investment_history(account_id: str | None = None) -> dict:
+    try:
+        return history(account_id, investment_only=True)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@app.get("/api/benchmarks/spy")
+async def get_spy_benchmark(start_date: str, end_date: str) -> dict:
+    try:
+        return await benchmark_history(start_date, end_date)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=502, detail=f"Yahoo benchmark request failed: {error}"
+        ) from error
 
 
 @app.get("/api/holdings")

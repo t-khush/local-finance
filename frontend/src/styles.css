@@ -105,6 +105,7 @@ select:focus, input:focus { border-color: #8d73ff; box-shadow: 0 0 0 3px #8d73ff
 .account-row { width: 100%; display: grid; grid-template-columns: 42px minmax(165px, 1fr) minmax(100px, 1.4fr) 120px 18px; align-items: center; gap: 14px; padding: 14px 8px; border: 0; border-top: 1px solid #f0ede8; border-radius: 10px; background: transparent; color: var(--ink); text-align: left; transition: 150ms ease; }
 .account-row:first-child { border-top: 0; }
 .account-row:hover, .account-row:focus-visible { background: #f8f6ff; outline: none; box-shadow: inset 0 0 0 1px #ded6ff; }
+.account-row.selected { background: #f3efff; box-shadow: inset 0 0 0 1px #cfc4ff; }
 .account-icon { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 11px; }
 .account-icon svg { width: 18px; }
 .color-0 { color: #6544e8; background: #ebe6ff; }
@@ -136,6 +137,17 @@ select:focus, input:focus { border-color: #8d73ff; box-shadow: 0 0 0 3px #8d73ff
 .icon-button:hover { background: #e9e4de; }
 
 .import-panel { background: linear-gradient(120deg, #fff 62%, #f0ebff); }
+.investment-history-panel { overflow: hidden; background: linear-gradient(145deg, #fff 72%, #f5f1ff); }
+.investment-history-toolbar { display: flex; align-items: center; gap: 10px; margin: -4px 0 22px; }
+.investment-history-toolbar select { min-width: 230px; }
+.investment-history-toolbar .range-control { margin-left: auto; }
+.benchmark-toggle { min-height: 40px; display: inline-flex; align-items: center; gap: 7px; padding: 8px 12px; border: 1px solid #dcd6cf; border-radius: 10px; color: #665f6b; background: #fff; font-size: 12px; font-weight: 700; }
+.benchmark-toggle:hover { border-color: #aaa0cc; background: #f8f6ff; }
+.benchmark-toggle.active { border-color: #8974e8; color: #563bd1; background: #eeeaff; box-shadow: 0 0 0 3px #8d73ff12; }
+.benchmark-summary { flex-wrap: wrap; gap: 24px 48px; }
+.benchmark-note { display: flex; align-items: center; gap: 7px; margin-top: 11px; color: #77707b; font-size: 10px; line-height: 1.4; }
+.benchmark-note svg { flex: 0 0 auto; color: #6d4aff; }
+.benchmark-chart { height: 350px; }
 .reconciliation-banner { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 12px; padding: 16px 18px; border: 1px solid #bfe1d4; border-radius: 14px; color: #236b56; background: #e9f6f0; }
 .reconciliation-banner.adjusted { border-color: #e8c88d; color: #76531c; background: #fff7e8; }
 .reconciliation-banner > svg { margin-top: 1px; }
@@ -336,6 +348,8 @@ td span, td small { margin-top: 2px; color: #9a939d; font-size: 9px; }
   .detail-actions { flex-wrap: wrap; justify-content: flex-end; }
   .portfolio-actions { flex-wrap: wrap; }
   .history-controls { flex-wrap: wrap; }
+  .investment-history-toolbar { flex-wrap: wrap; }
+  .investment-history-toolbar .range-control { margin-left: 0; }
   .chart-summary { gap: 24px; }
   .chart-shell { height: 270px; }
   .account-row { grid-template-columns: 40px 1fr auto; }
@@ -352,6 +366,10 @@ td span, td small { margin-top: 2px; color: #9a939d; font-size: 9px; }
   .detail-actions .button { flex: 1; }
   .portfolio-actions { display: grid; width: 100%; }
   .portfolio-actions select, .portfolio-actions .button { width: 100%; }
+  .investment-history-toolbar { display: grid; grid-template-columns: 1fr; }
+  .investment-history-toolbar select, .benchmark-toggle { width: 100%; }
+  .investment-history-toolbar .range-control { width: max-content; max-width: 100%; }
+  .benchmark-summary { display: grid; grid-template-columns: 1fr 1fr; }
   .group-grid { grid-template-columns: 1fr 1fr; }
   .month-toolbar { display: grid; }
   .month-picker { width: 100%; }

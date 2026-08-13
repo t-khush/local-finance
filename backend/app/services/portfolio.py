@@ -6,6 +6,7 @@ import re
 import shutil
 import sqlite3
 import uuid
+from bisect import bisect_right
 from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -23,11 +24,19 @@ from ..parsers import (
 from ..parsers.common import StatementParseError, infer_date_from_filename
 from ..schemas import AccountCreate, AccountUpdate, SnapshotCreate
 from .quotes import (
+    fetch_benchmark_prices,
     fetch_historical_prices,
     fetch_quotes,
     is_cusip,
     quote_date,
 )
+
+INVESTMENT_ACCOUNT_TYPES = {
+    "taxable_brokerage",
+    "roth_ira",
+    "traditional_ira",
+    "401k",
+}
 
 
 def now_iso() -> str:
@@ -260,6 +269,7 @@ def _parse_statement(
     filename: str,
     raw: bytes,
     requested_date: str | None,
+    target_account: dict | None = None,
 ) -> ParsedStatement:
     fallback_date = requested_date or infer_date_from_filename(filename)
     if provider == "robinhood":
@@ -274,7 +284,12 @@ def _parse_statement(
         raise StatementParseError("Statement date must use YYYY-MM-DD.") from error
     text = raw.decode("utf-8-sig")
     if provider == "fidelity":
-        return parse_fidelity_csv(text, fallback_date)
+        return parse_fidelity_csv(
+            text,
+            fallback_date,
+            target_account["name"] if target_account else None,
+            target_account["account_type"] if target_account else None,
+        )
     if provider == "schwab":
         return parse_schwab_csv(text, fallback_date)
     raise StatementParseError(f"Unsupported brokerage provider: {provider}")
@@ -296,7 +311,7 @@ def import_statement(
     if len(raw) > 30 * 1024 * 1024:
         raise ValueError("Statements must be 30 MB or smaller.")
     parsed = parsed_statement or _parse_statement(
-        provider, filename, raw, requested_date
+        provider, filename, raw, requested_date, account
     )
     file_hash = hashlib.sha256(raw).hexdigest()
     imported_at = now_iso()
@@ -539,7 +554,14 @@ def reconcile_import(import_id: str) -> dict:
             )
             cash_mismatch = abs(cash_difference) > Decimal("0.02")
             difference_count = len(differences) + int(cash_mismatch)
-            if difference_count:
+            if imported["provider"] in {"fidelity", "schwab"}:
+                status = "anchor_only"
+                message = (
+                    "Saved as an authoritative CSV holdings anchor. Because this "
+                    "export has no transaction history, changes since the prior CSV "
+                    "are not assigned to specific dates."
+                )
+            elif difference_count:
                 status = (
                     "anchor_only"
                     if not activity_rows
@@ -592,7 +614,13 @@ def create_account_with_statement(
         raise ValueError("Brokerage statements require an asset account.")
     if len(raw) > 30 * 1024 * 1024:
         raise ValueError("Statements must be 30 MB or smaller.")
-    parsed = _parse_statement(provider, filename, raw, requested_date)
+    parsed = _parse_statement(
+        provider,
+        filename,
+        raw,
+        requested_date,
+        {"name": payload.name, "account_type": payload.account_type},
+    )
     account = create_account(payload)
     try:
         imported = import_statement(
@@ -633,7 +661,18 @@ def list_holdings(account_id: str | None = None) -> list[dict]:
                 JOIN imports imported ON imported.id = position.import_id
                 JOIN securities security ON security.id = position.security_id
                 JOIN accounts account ON account.id = position.account_id
-                WHERE imported.active = 1 {account_filter}
+                WHERE imported.active = 1
+                  AND imported.id = (
+                    SELECT latest.id
+                    FROM imports latest
+                    WHERE latest.account_id = imported.account_id
+                      AND latest.active = 1
+                    ORDER BY latest.statement_date DESC,
+                             latest.imported_at DESC,
+                             latest.id DESC
+                    LIMIT 1
+                  )
+                  {account_filter}
                 ORDER BY account.name, position.market_value_minor DESC""",
             parameters,
         ).fetchall()
@@ -672,6 +711,7 @@ def list_holdings(account_id: str | None = None) -> list[dict]:
                     else None
                 ),
                 "asset_type": row["asset_type"],
+                "import_id": row["import_id"],
                 "statement_date": row["statement_date"],
                 "quote_date": row["quote_date"],
             }
@@ -760,7 +800,9 @@ def _apply_activity(state: dict[str, dict], activity: sqlite3.Row) -> None:
 
 
 def _state_value(
-    state: dict[str, dict], price_map: dict[tuple[str, str], Decimal], point_date: str
+    state: dict[str, dict],
+    price_history: dict[str, list[tuple[str, Decimal]]],
+    point_date: str,
 ) -> Decimal:
     total = Decimal(0)
     for symbol, position in state.items():
@@ -770,11 +812,12 @@ def _state_value(
         if position["asset_type"] == "cash" or symbol == "CASH-USD":
             total += quantity
             continue
-        price = (
-            price_map.get((symbol, point_date))
-            if position["asset_type"] == "security"
-            else None
-        )
+        price = None
+        if position["asset_type"] == "security":
+            symbol_prices = price_history.get(symbol, [])
+            price_index = bisect_right(symbol_prices, (point_date, Decimal("Infinity")))
+            if price_index:
+                price = symbol_prices[price_index - 1][1]
         total += quantity * (
             price if price is not None else position["fallback_unit_value"]
         )
@@ -873,7 +916,7 @@ async def rebuild_account_history(
             """DELETE FROM account_snapshots
                WHERE account_id = ?
                  AND source IN (
-                   'market', 'reconstructed', 'estimated', 'provisional'
+                   'market', 'reconstructed', 'estimated', 'projected', 'provisional'
                  )""",
             (account_id,),
         )
@@ -886,13 +929,25 @@ async def rebuild_account_history(
                WHERE price.price_date >= ? AND price.price_date <= ?""",
             (first_date, today),
         ).fetchall()
-        price_map = {
-            (row["symbol"], row["price_date"]): Decimal(row["price_micros"])
-            / Decimal(1_000_000)
-            for row in price_rows
-        }
+        price_history: dict[str, list[tuple[str, Decimal]]] = defaultdict(list)
+        for row in price_rows:
+            price_history[row["symbol"]].append(
+                (
+                    row["price_date"],
+                    Decimal(row["price_micros"]) / Decimal(1_000_000),
+                )
+            )
+        for values in price_history.values():
+            values.sort()
+        priced_dates = [
+            price_date
+            for symbol, values in price_history.items()
+            if symbol in symbols
+            for price_date, _ in values
+        ]
+        latest_priced_date = max(priced_dates, default=None)
 
-        snapshots: list[tuple[str, Decimal, str]] = []
+        snapshots: list[tuple[str, Decimal, str, str]] = []
         for index, anchor in enumerate(anchors):
             state = _anchor_state(connection, anchor["id"])
             next_anchor = anchors[index + 1] if index + 1 < len(anchors) else None
@@ -914,47 +969,77 @@ async def rebuild_account_history(
                     if next_anchor["reconciliation_json"]
                     else None
                 )
-                source = (
-                    "reconstructed"
-                    if activities
-                    and reconciliation
-                    and reconciliation["status"] == "reconciled"
-                    else "estimated"
-                )
+                if anchor["provider"] in {"fidelity", "schwab"}:
+                    source = "projected"
+                else:
+                    source = (
+                        "reconstructed"
+                        if activities
+                        and reconciliation
+                        and reconciliation["status"] == "reconciled"
+                        else "estimated"
+                    )
                 for point_date in _weekdays(
                     anchor["statement_date"], next_anchor["statement_date"]
                 ):
                     for activity in by_date.get(point_date, []):
                         _apply_activity(state, activity)
                     snapshots.append(
-                        (point_date, _state_value(state, price_map, point_date), source)
+                        (
+                            point_date,
+                            _state_value(state, price_history, point_date),
+                            source,
+                            anchor["id"],
+                        )
                     )
             else:
+                last_history_date = latest_priced_date if symbols else today
+                if last_history_date is None:
+                    continue
                 for point_date in _weekdays(
                     anchor["statement_date"],
-                    (date.fromisoformat(today) + timedelta(days=1)).isoformat(),
+                    (
+                        date.fromisoformat(last_history_date) + timedelta(days=1)
+                    ).isoformat(),
                 ):
+                    source = (
+                        "projected"
+                        if anchor["provider"] in {"fidelity", "schwab"}
+                        else "provisional"
+                    )
                     snapshots.append(
                         (
                             point_date,
-                            _state_value(state, price_map, point_date),
-                            "provisional",
+                            _state_value(state, price_history, point_date),
+                            source,
+                            anchor["id"],
                         )
                     )
 
     with transaction() as connection:
-        for point_date, value, source in snapshots:
+        for point_date, value, source, anchor_import_id in snapshots:
             connection.execute(
                 """INSERT INTO account_snapshots
-                   (id, account_id, snapshot_date, value_minor, source, recorded_at)
-                   VALUES (?, ?, ?, ?, ?, ?)
+                   (id, account_id, snapshot_date, value_minor, source, import_id,
+                    recorded_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(account_id, snapshot_date, source) DO UPDATE SET
                      value_minor = excluded.value_minor,
+                     import_id = excluded.import_id,
                      recorded_at = excluded.recorded_at""",
-                (new_id(), account_id, point_date, to_minor(value), source, fetched_at),
+                (
+                    new_id(),
+                    account_id,
+                    point_date,
+                    to_minor(value),
+                    source,
+                    anchor_import_id,
+                    fetched_at,
+                ),
             )
         has_reconciliation_adjustments = any(
-            anchor["reconciliation_json"]
+            anchor["provider"] == "robinhood"
+            and anchor["reconciliation_json"]
             and json.loads(anchor["reconciliation_json"])["difference_count"]
             for anchor in anchors
         )
@@ -967,8 +1052,13 @@ async def rebuild_account_history(
     return {
         "status": status,
         "point_count": len(snapshots),
-        "finalized_count": sum(source != "provisional" for _, _, source in snapshots),
-        "provisional_count": sum(source == "provisional" for _, _, source in snapshots),
+        "finalized_count": sum(
+            source == "reconstructed" for _, _, source, _ in snapshots
+        ),
+        "projected_count": sum(source == "projected" for _, _, source, _ in snapshots),
+        "provisional_count": sum(
+            source == "provisional" for _, _, source, _ in snapshots
+        ),
         "historical_price_count": len(historical_prices),
         "errors": errors,
     }
@@ -1029,6 +1119,17 @@ async def refresh_prices() -> dict:
     if snapshot_date:
         with transaction() as connection:
             for account_id, account_holdings in holdings_by_account.items():
+                if snapshot_date <= account_holdings[0]["statement_date"]:
+                    continue
+                anchor_import_id = account_holdings[0]["import_id"]
+                anchor = connection.execute(
+                    "SELECT provider FROM imports WHERE id = ?", (anchor_import_id,)
+                ).fetchone()
+                source = (
+                    "projected"
+                    if anchor and anchor["provider"] in {"fidelity", "schwab"}
+                    else "provisional"
+                )
                 total = sum(
                     (
                         Decimal(str(holding["current_value"]))
@@ -1038,12 +1139,22 @@ async def refresh_prices() -> dict:
                 )
                 connection.execute(
                     """INSERT INTO account_snapshots
-                       (id, account_id, snapshot_date, value_minor, source, recorded_at)
-                       VALUES (?, ?, ?, ?, 'provisional', ?)
+                       (id, account_id, snapshot_date, value_minor, source, import_id,
+                        recorded_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)
                        ON CONFLICT(account_id, snapshot_date, source) DO UPDATE SET
                          value_minor = excluded.value_minor,
+                         import_id = excluded.import_id,
                          recorded_at = excluded.recorded_at""",
-                    (new_id(), account_id, snapshot_date, to_minor(total), fetched_at),
+                    (
+                        new_id(),
+                        account_id,
+                        snapshot_date,
+                        to_minor(total),
+                        source,
+                        anchor_import_id,
+                        fetched_at,
+                    ),
                 )
     return {
         "provider": quotes[0].provider if quotes else settings.quote_provider,
@@ -1054,11 +1165,12 @@ async def refresh_prices() -> dict:
     }
 
 
-def history(account_id: str | None = None) -> dict:
+def history(account_id: str | None = None, investment_only: bool = False) -> dict:
     accounts = [
         account
         for account in list_accounts()
-        if not account_id or account["id"] == account_id
+        if (not account_id or account["id"] == account_id)
+        and (not investment_only or account["account_type"] in INVESTMENT_ACCOUNT_TYPES)
     ]
     account_ids = [account["id"] for account in accounts]
     if account_id and not account_ids:
@@ -1068,10 +1180,14 @@ def history(account_id: str | None = None) -> dict:
     placeholders = ",".join("?" for _ in account_ids)
     with connect() as connection:
         rows = connection.execute(
-            f"""SELECT account_id, snapshot_date, value_minor, source, recorded_at
-                FROM account_snapshots
-                WHERE account_id IN ({placeholders})
-                ORDER BY snapshot_date, recorded_at""",
+            f"""SELECT snapshot.account_id, snapshot.snapshot_date,
+                       snapshot.value_minor, snapshot.source, snapshot.recorded_at,
+                       imported.statement_date AS anchor_date,
+                       imported.provider AS anchor_provider
+                FROM account_snapshots snapshot
+                LEFT JOIN imports imported ON imported.id = snapshot.import_id
+                WHERE snapshot.account_id IN ({placeholders})
+                ORDER BY snapshot.snapshot_date, snapshot.recorded_at""",
             account_ids,
         ).fetchall()
     if account_id:
@@ -1088,6 +1204,14 @@ def history(account_id: str | None = None) -> dict:
                     "date": point_date,
                     "value": from_minor(row["value_minor"]),
                     "source": row["source"],
+                    **(
+                        {
+                            "anchor_date": row["anchor_date"],
+                            "anchor_provider": row["anchor_provider"],
+                        }
+                        if row["anchor_date"]
+                        else {}
+                    ),
                     "complete": True,
                     "covered_accounts": 1,
                     "total_accounts": 1,
@@ -1112,6 +1236,7 @@ def history(account_id: str | None = None) -> dict:
         "simplefin": 0,
         "reconstructed": 1,
         "estimated": 2,
+        "projected": 3,
         "market": 3,
         "provisional": 3,
     }
@@ -1144,6 +1269,27 @@ def history(account_id: str | None = None) -> dict:
             }
         )
     return {"scope": "overall", "account_count": len(accounts), "points": points}
+
+
+async def benchmark_history(
+    start_date: str, end_date: str, symbol: str = "SPY"
+) -> dict:
+    if symbol != "SPY":
+        raise ValueError("SPY is the only supported benchmark.")
+    try:
+        date.fromisoformat(start_date)
+        date.fromisoformat(end_date)
+    except ValueError as error:
+        raise ValueError("Benchmark dates must use YYYY-MM-DD.") from error
+    prices = await fetch_benchmark_prices(symbol, start_date, end_date)
+    return {
+        "symbol": symbol,
+        "provider": "yahoo",
+        "price_type": "adjusted_close",
+        "points": [
+            {"date": price.price_date, "value": float(price.price)} for price in prices
+        ],
+    }
 
 
 def dashboard() -> dict:

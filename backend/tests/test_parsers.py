@@ -121,6 +121,38 @@ def test_rejects_a_multi_account_fidelity_export():
         parse_fidelity_csv(text, "2026-08-03")
 
 
+@pytest.mark.parametrize(
+    ("target_name", "target_type", "expected_name", "expected_symbol"),
+    [
+        ("Fidelity Brokerage", "taxable_brokerage", "Individual - TOD", "VTI"),
+        ("Roth IRA", "roth_ira", "ROTH IRA", "VXUS"),
+        ("401k", "401k", "META PLATFORMS", "59101F100"),
+    ],
+)
+def test_selects_the_matching_account_from_a_combined_fidelity_export(
+    target_name: str,
+    target_type: str,
+    expected_name: str,
+    expected_symbol: str,
+):
+    text = """Account number,Account name,Symbol,Description,Quantity,Last price,Current value,Type
+1,Individual - TOD,VTI,Vanguard,1,$100,$100,Cash
+2,ROTH IRA,VXUS,Vanguard,1,$50,$50,Cash
+3,META PLATFORMS,59101F100,Target fund,1,$25,$25,
+4,Health Savings Account,FXAIX,Fidelity 500,1,$20,$20,Cash
+"""
+
+    statement = parse_fidelity_csv(
+        text,
+        "2026-08-13",
+        target_name,
+        target_type,
+    )
+
+    assert statement.source_account_name == expected_name
+    assert [position.symbol for position in statement.positions] == [expected_symbol]
+
+
 def test_parses_schwab_preamble_cash_and_total():
     statement = parse_schwab_csv(
         '"Positions for account Individual as of 06:00 PM ET, 2026/08/03"\n'

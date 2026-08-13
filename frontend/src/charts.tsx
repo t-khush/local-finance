@@ -17,7 +17,8 @@ import 'chartjs-adapter-date-fns';
 import { Bar, Doughnut, Line } from 'react-chartjs-2';
 
 import type { CategorySpend, MonthlySpend } from './transactions';
-import type { HistoryPoint, ProjectionPoint } from './types';
+import { calendarDateTimestamp } from './history';
+import type { BenchmarkComparisonPoint, HistoryPoint, ProjectionPoint } from './types';
 
 ChartJS.register(
   CategoryScale,
@@ -50,7 +51,7 @@ const money = new Intl.NumberFormat('en-US', {
 
 export function WealthHistoryChart({ points }: { points: HistoryPoint[] }) {
   const values = points.map(point => ({
-    x: new Date(`${point.date}T00:00:00Z`).valueOf(),
+    x: calendarDateTimestamp(point.date),
     y: point.value,
   }));
   const options: ChartOptions<'line'> = {
@@ -67,8 +68,14 @@ export function WealthHistoryChart({ points }: { points: HistoryPoint[] }) {
           label: context => money.format(Number(context.parsed.y)),
           afterLabel: context => {
             const point = points[context.dataIndex];
+            const anchorDate = point.anchor_date
+              ? new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+                .format(calendarDateTimestamp(point.anchor_date))
+              : null;
             const source = point.source === 'provisional'
               ? 'Estimate using the latest statement holdings and Yahoo closing prices'
+              : point.source === 'projected'
+                ? `Estimated from ${anchorDate ?? 'the latest'} holdings snapshot`
               : point.source === 'reconstructed'
                 ? 'Calculated from confirmed statement activity and Yahoo closing prices'
                 : point.source === 'estimated'
@@ -88,7 +95,13 @@ export function WealthHistoryChart({ points }: { points: HistoryPoint[] }) {
         time: { unit: 'day', displayFormats: { day: 'MMM d' } },
         grid: { display: false },
         border: { display: false },
-        ticks: { source: 'data', maxRotation: 0, color: '#857f8b' },
+        ticks: {
+          source: 'auto',
+          autoSkip: true,
+          maxTicksLimit: 8,
+          maxRotation: 0,
+          color: '#857f8b',
+        },
       },
       y: {
         grid: { color: '#ece8e3' },
@@ -115,18 +128,105 @@ export function WealthHistoryChart({ points }: { points: HistoryPoint[] }) {
               pointRadius: points.length < 16 ? 4 : 0,
               pointHoverRadius: 6,
               pointBackgroundColor: context =>
-                ['provisional', 'estimated'].includes(points[context.dataIndex]?.source)
+                ['provisional', 'projected', 'estimated'].includes(points[context.dataIndex]?.source)
                   ? '#afa8ba'
                   : points[context.dataIndex]?.complete ? '#6d4aff' : '#afa8ba',
               segment: {
                 borderDash: (context: ScriptableLineSegmentContext) =>
                   points[context.p0DataIndex]?.complete &&
                   points[context.p1DataIndex]?.complete &&
-                  !['provisional', 'estimated'].includes(points[context.p0DataIndex]?.source) &&
-                  !['provisional', 'estimated'].includes(points[context.p1DataIndex]?.source)
+                  !['provisional', 'projected', 'estimated'].includes(points[context.p0DataIndex]?.source) &&
+                  !['provisional', 'projected', 'estimated'].includes(points[context.p1DataIndex]?.source)
                     ? undefined
                     : [7, 7],
               },
+            },
+          ],
+        }}
+        options={options}
+      />
+    </div>
+  );
+}
+
+export function BenchmarkComparisonChart({ points }: { points: BenchmarkComparisonPoint[] }) {
+  const options: ChartOptions<'line'> = {
+    responsive: true,
+    maintainAspectRatio: false,
+    animation: false,
+    normalized: true,
+    interaction: { mode: 'index', axis: 'x', intersect: false },
+    plugins: {
+      legend: {
+        display: true,
+        position: 'bottom',
+        labels: { usePointStyle: true, pointStyle: 'line', color: '#6f6873' },
+      },
+      tooltip: {
+        callbacks: {
+          label: context => `${context.dataset.label}: ${new Intl.NumberFormat('en-US', {
+            style: 'percent',
+            maximumFractionDigits: 2,
+            signDisplay: 'exceptZero',
+          }).format(Number(context.parsed.y))}`,
+        },
+      },
+      decimation: { enabled: true, algorithm: 'min-max' },
+    },
+    scales: {
+      x: {
+        type: 'time',
+        time: { unit: 'day', displayFormats: { day: 'MMM d' } },
+        grid: { display: false },
+        border: { display: false },
+        ticks: { source: 'auto', autoSkip: true, maxTicksLimit: 8, maxRotation: 0, color: '#857f8b' },
+      },
+      y: {
+        grid: { color: '#ece8e3' },
+        border: { display: false },
+        ticks: {
+          color: '#857f8b',
+          callback: value => new Intl.NumberFormat('en-US', {
+            style: 'percent',
+            maximumFractionDigits: 0,
+            signDisplay: 'exceptZero',
+          }).format(Number(value)),
+        },
+      },
+    },
+  };
+  return (
+    <div className="chart-shell benchmark-chart">
+      <Line
+        aria-label="Investment growth compared with SPY"
+        role="img"
+        data={{
+          datasets: [
+            {
+              label: 'Your investments',
+              data: points.map(point => ({
+                x: calendarDateTimestamp(point.date),
+                y: point.portfolio_growth,
+              })),
+              parsing: false,
+              borderColor: '#6d4aff',
+              backgroundColor: 'rgba(109, 74, 255, .08)',
+              borderWidth: 3,
+              pointRadius: 0,
+              pointHoverRadius: 5,
+            },
+            {
+              label: 'SPY',
+              data: points.map(point => ({
+                x: calendarDateTimestamp(point.date),
+                y: point.benchmark_growth,
+              })),
+              parsing: false,
+              borderColor: '#2f9574',
+              borderWidth: 2.5,
+              borderDash: [7, 6],
+              pointRadius: 0,
+              pointHoverRadius: 5,
             },
           ],
         }}

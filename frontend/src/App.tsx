@@ -25,16 +25,22 @@ import {
   WalletCards,
   X,
 } from 'lucide-react';
-import { type DragEvent, FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { type DragEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { api } from './api';
 import {
   CategoryBreakdownChart,
   MonthlySpendingChart,
   ProjectionChart,
+  BenchmarkComparisonChart,
   WealthHistoryChart,
 } from './charts';
-import { comparableChange, filterHistory, type RangeKey } from './history';
+import {
+  compareHistoryToBenchmark,
+  comparableChange,
+  filterHistory,
+  type RangeKey,
+} from './history';
 import { type AppRoute, overviewRoute, parseRoute, routeUrl, type View } from './routes';
 import {
   availableTransactionMonths,
@@ -46,6 +52,7 @@ import {
 } from './transactions';
 import type {
   Account,
+  BenchmarkHistory,
   Dashboard,
   History,
   Holding,
@@ -81,8 +88,13 @@ const sharePercent = new Intl.NumberFormat('en-US', {
 const statementDate = (value: string) => new Intl.DateTimeFormat('en-US', {
   month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC',
 }).format(new Date(`${value}T00:00:00Z`));
-const explainReconciliation = (result: ImportReconciliation | null) => {
+const explainReconciliation = (result: ImportReconciliation | null, provider?: string) => {
   if (!result) return 'Statement saved as an exact account value.';
+  if (provider === 'fidelity' || provider === 'schwab') {
+    return result.previous_statement_date
+      ? 'Saved as a new exact CSV holdings anchor. Changes since the prior CSV are not assigned to specific trade dates.'
+      : 'Saved as the first exact CSV holdings anchor for this account.';
+  }
   if (result.status === 'initial_anchor') {
     return 'Saved as the first exact statement value for this account.';
   }
@@ -427,7 +439,12 @@ function App() {
                 initialFilter={investmentFilter}
                 initialImportOpen={statementImportOpen}
                 onImported={async message => { await load(); flash(message); }}
-                onError={setError}
+                onFilterChange={nextFilter => commitRoute({
+                  view: 'investments',
+                  accountId: null,
+                  investmentFilter: nextFilter,
+                  statementImportOpen: false,
+                })}
               />
             )}
             {view === 'planning' && dashboard && <Planning startingBalance={dashboard.investments} onError={setError} />}
@@ -515,8 +532,8 @@ function Overview({ dashboard, history, setHistory, onAddAccount, onSelectAccoun
   );
 }
 
-function AccountRow({ account, max, colorIndex, onClick }: { account: Account; max: number; colorIndex: number; onClick: () => void }) {
-  return <button type="button" className="account-row" onClick={onClick} aria-label={`Open ${account.name} account details`}><div className={`account-icon color-${colorIndex % 5}`}>{account.account_kind === 'liability' ? <WalletCards /> : investmentTypes.has(account.account_type) ? <BarChart3 /> : <Landmark />}</div><div className="account-identity"><strong>{account.name}</strong><span>{account.institution || account.account_type.replaceAll('_', ' ')} · {account.as_of_date || 'No snapshot'}</span></div><div className="account-bar"><i style={{ width: `${Math.max(3, Math.abs(account.net_worth_value) / max * 100)}%` }} /></div><strong className={account.net_worth_value < 0 ? 'negative' : ''}>{money.format(account.net_worth_value)}</strong><ChevronRight size={18} /></button>;
+function AccountRow({ account, max, colorIndex, onClick, selected = false, actionLabel }: { account: Account; max: number; colorIndex: number; onClick: () => void; selected?: boolean; actionLabel?: string }) {
+  return <button type="button" className={`account-row${selected ? ' selected' : ''}`} onClick={onClick} aria-label={actionLabel ?? `Open ${account.name} account details`} aria-pressed={actionLabel ? selected : undefined}><div className={`account-icon color-${colorIndex % 5}`}>{account.account_kind === 'liability' ? <WalletCards /> : investmentTypes.has(account.account_type) ? <BarChart3 /> : <Landmark />}</div><div className="account-identity"><strong>{account.name}</strong><span>{account.institution || account.account_type.replaceAll('_', ' ')} · {account.as_of_date || 'No snapshot'}</span></div><div className="account-bar"><i style={{ width: `${Math.max(3, Math.abs(account.net_worth_value) / max * 100)}%` }} /></div><strong className={account.net_worth_value < 0 ? 'negative' : ''}>{money.format(account.net_worth_value)}</strong><ChevronRight size={18} /></button>;
 }
 
 function AccountDetail({ account, holdings, imports, onBack, onViewPortfolio, onUpdated, onDeleted, onError }: { account: Account; holdings: Holding[]; imports: ImportRecord[]; onBack: () => void; onViewPortfolio: (accountId: string, addStatement?: boolean) => void; onUpdated: () => Promise<void>; onDeleted: () => Promise<void>; onError: (message: string) => void }) {
@@ -635,7 +652,7 @@ function brokerageProviderForAccount(account: Account | undefined): string {
   return 'robinhood';
 }
 
-function Investments({ accounts, holdings, imports, initialFilter, initialImportOpen, onImported, onError }: { accounts: Account[]; holdings: Holding[]; imports: ImportRecord[]; initialFilter: string; initialImportOpen: boolean; onImported: (message: string) => Promise<void>; onError: (message: string) => void }) {
+function Investments({ accounts, holdings, imports, initialFilter, initialImportOpen, onImported, onFilterChange }: { accounts: Account[]; holdings: Holding[]; imports: ImportRecord[]; initialFilter: string; initialImportOpen: boolean; onImported: (message: string) => Promise<void>; onFilterChange: (filter: string) => void }) {
   const [provider, setProvider] = useState('robinhood');
   const [accountId, setAccountId] = useState(() => matchingBrokerageAccount(accounts, 'robinhood'));
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
@@ -644,25 +661,108 @@ function Investments({ accounts, holdings, imports, initialFilter, initialImport
   const [filter, setFilter] = useState(initialFilter);
   const [showImport, setShowImport] = useState(initialImportOpen);
   const [lastImport, setLastImport] = useState<StatementImportResult | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [portfolioHistory, setPortfolioHistory] = useState<History | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [range, setRange] = useState<RangeKey>('ALL');
+  const [compareSpy, setCompareSpy] = useState(false);
+  const [benchmark, setBenchmark] = useState<BenchmarkHistory | null>(null);
+  const [benchmarkLoading, setBenchmarkLoading] = useState(false);
+  const [benchmarkError, setBenchmarkError] = useState<string | null>(null);
+  const importResultRef = useRef<HTMLElement | null>(null);
   useEffect(() => { if (!accountId && accounts[0]) setAccountId(accounts[0].id); }, [accountId, accounts]);
   useEffect(() => {
-    setFilter(initialFilter);
     setShowImport(initialImportOpen);
+  }, [initialImportOpen]);
+  useEffect(() => {
+    setFilter(initialFilter);
     if (initialFilter !== 'all') {
       const selected = accounts.find(account => account.id === initialFilter);
       setAccountId(initialFilter);
       setProvider(brokerageProviderForAccount(selected));
       setFile(null);
     }
-  }, [accounts, initialFilter, initialImportOpen]);
-  const visible = filter === 'all' ? holdings : holdings.filter(item => item.account_id === filter);
-  const visibleImports = filter === 'all' ? imports : imports.filter(item => item.account_id === filter);
-  const total = visible.reduce((sum, item) => sum + item.current_value, 0);
+  }, [accounts, initialFilter]);
+
+  useEffect(() => {
+    if (!lastImport || !showImport) return;
+    const frame = window.requestAnimationFrame(() => {
+      importResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [lastImport, showImport]);
+
+  useEffect(() => {
+    let active = true;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    setBenchmark(null);
+    void api.get<History>(`/api/investments/history${filter === 'all' ? '' : `?account_id=${encodeURIComponent(filter)}`}`)
+      .then(nextHistory => { if (active) setPortfolioHistory(nextHistory); })
+      .catch(loadError => { if (active) setHistoryError(loadError instanceof Error ? loadError.message : String(loadError)); })
+      .finally(() => { if (active) setHistoryLoading(false); });
+    return () => { active = false; };
+  }, [filter, imports]);
+
+  useEffect(() => {
+    if (!compareSpy || !portfolioHistory?.points.length) return;
+    const benchmarkPortfolio = portfolioHistory.scope === 'overall'
+      ? portfolioHistory.points.filter(point => point.complete)
+      : portfolioHistory.points;
+    if (!benchmarkPortfolio.length) return;
+    let active = true;
+    setBenchmarkLoading(true);
+    setBenchmarkError(null);
+    const startDate = benchmarkPortfolio[0].date;
+    const endDate = benchmarkPortfolio.at(-1)!.date;
+    void api.get<BenchmarkHistory>(`/api/benchmarks/spy?start_date=${encodeURIComponent(startDate)}&end_date=${encodeURIComponent(endDate)}`)
+      .then(nextBenchmark => { if (active) setBenchmark(nextBenchmark); })
+      .catch(loadError => { if (active) setBenchmarkError(loadError instanceof Error ? loadError.message : String(loadError)); })
+      .finally(() => { if (active) setBenchmarkLoading(false); });
+    return () => { active = false; };
+  }, [compareSpy, portfolioHistory]);
+
+  const selectedAccount = filter === 'all' ? null : accounts.find(account => account.id === filter) ?? null;
+  const selectedHoldings = selectedAccount ? holdings.filter(item => item.account_id === selectedAccount.id) : [];
+  const visibleImports = selectedAccount ? imports.filter(item => item.account_id === selectedAccount.id) : imports;
+  const visiblePoints = useMemo(() => filterHistory(portfolioHistory?.points ?? [], range), [portfolioHistory?.points, range]);
+  const chartPoints = useMemo(
+    () => portfolioHistory?.scope === 'overall' ? visiblePoints.filter(point => point.complete) : visiblePoints,
+    [portfolioHistory?.scope, visiblePoints],
+  );
+  const change = comparableChange(chartPoints);
+  const comparison = useMemo(
+    () => compareHistoryToBenchmark(chartPoints, benchmark?.points ?? []),
+    [benchmark?.points, chartPoints],
+  );
+  const latestComparison = comparison.at(-1);
+  const incomplete = visiblePoints.some(point => !point.complete);
+  const accountMax = Math.max(...accounts.map(account => Math.abs(account.net_worth_value)), 1);
+  const portfolioTotal = accounts.reduce((sum, account) => sum + account.net_worth_value, 0);
+
+  const chooseFilter = (nextFilter: string) => {
+    setFilter(nextFilter);
+    setRange('ALL');
+    setBenchmark(null);
+    onFilterChange(nextFilter);
+  };
+
+  const openImporter = () => {
+    if (selectedAccount) {
+      setAccountId(selectedAccount.id);
+      setProvider(brokerageProviderForAccount(selectedAccount));
+    }
+    setFile(null);
+    setImportError(null);
+    setShowImport(true);
+  };
 
   const upload = async (event: FormEvent) => {
     event.preventDefault();
     if (!file || !accountId) return;
     setUploading(true);
+    setImportError(null);
     try {
       const body = new FormData();
       body.set('account_id', accountId);
@@ -673,16 +773,17 @@ function Investments({ accounts, holdings, imports, initialFilter, initialImport
       setFile(null);
       setLastImport(result);
       const estimatedDays = result.history_backfill.provisional_count ?? 0;
+      const projectedDays = result.history_backfill.projected_count ?? 0;
       const historyMessage = result.history_backfill.point_count
-        ? ` Calculated ${result.history_backfill.point_count} daily account values.${estimatedDays ? ` ${estimatedDays} dates after ${statementDate(result.statement_date)} are estimates using those holdings and Yahoo closing prices; the next statement may revise them.` : ''}`
+        ? ` Calculated ${result.history_backfill.point_count} daily account values.${projectedDays ? ` ${projectedDays} dates are estimates based on their preceding CSV holdings snapshot and Yahoo closing prices.` : ''}${estimatedDays ? ` ${estimatedDays} dates after ${statementDate(result.statement_date)} are estimates using those holdings and Yahoo closing prices; the next Robinhood statement can reconcile them.` : ''}`
         : '';
       const pricingWarning = result.history_backfill.errors.length
         ? ` ${result.history_backfill.errors.length} ticker${result.history_backfill.errors.length === 1 ? '' : 's'} could not be priced and kept a statement or trade value.`
         : '';
-      await onImported(`Imported ${result.position_count} positions and ${result.activity_count} statement entries totaling ${money.format(result.total_value)} as of ${result.statement_date}. ${explainReconciliation(result.reconciliation)}${historyMessage}${pricingWarning}`);
-      setShowImport(false);
+      const sourceAccount = result.source_account_name ? ` from ${result.source_account_name}` : '';
+      await onImported(`${result.provider === 'robinhood' ? `Imported ${result.position_count} positions and ${result.activity_count} statement entries` : `Imported a ${result.position_count}-position holdings snapshot${sourceAccount}`} totaling ${money.format(result.total_value)} as of ${result.statement_date}. ${explainReconciliation(result.reconciliation, result.provider)}${historyMessage}${pricingWarning}`);
     } catch (uploadError) {
-      onError(uploadError instanceof Error ? uploadError.message : String(uploadError));
+      setImportError(uploadError instanceof Error ? uploadError.message : String(uploadError));
     } finally {
       setUploading(false);
     }
@@ -698,44 +799,83 @@ function Investments({ accounts, holdings, imports, initialFilter, initialImport
           </div>
           {accounts.length ? (
             <form className="import-form" onSubmit={upload}>
-              <label>Brokerage<select value={provider} onChange={event => { const nextProvider = event.target.value; setProvider(nextProvider); setAccountId(matchingBrokerageAccount(accounts, nextProvider)); setFile(null); }}><option value="robinhood">Robinhood PDF</option><option value="fidelity">Fidelity CSV</option><option value="schwab">Schwab CSV</option></select></label>
+              <label>Brokerage<select value={provider} onChange={event => { const nextProvider = event.target.value; setProvider(nextProvider); setAccountId(matchingBrokerageAccount(accounts, nextProvider)); setFile(null); setImportError(null); }}><option value="robinhood">Robinhood PDF</option><option value="fidelity">Fidelity CSV</option><option value="schwab">Schwab CSV</option></select></label>
               <label>Account<select value={accountId} onChange={event => setAccountId(event.target.value)}>{accounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
               <StatementDateField provider={provider} value={date} onChange={setDate} />
-              <StatementFileDrop provider={provider} file={file} onFile={nextFile => { onError(''); setFile(nextFile); }} onRejected={message => { setFile(null); onError(message); }} />
-              <button className="button primary" disabled={!file || uploading}>{uploading ? <RefreshCw className="spin" size={17} /> : <FileUp size={17} />} Import statement</button>
+              <StatementFileDrop provider={provider} file={file} onFile={nextFile => { setImportError(null); setFile(nextFile); }} onRejected={message => { setFile(null); setImportError(message); }} />
+              <button className="button primary" disabled={!file || uploading}>{uploading ? <><RefreshCw className="spin" size={17} /> Saving and pricing…</> : <><FileUp size={17} /> Import statement</>}</button>
             </form>
           ) : <EmptyState title="Create an investment account first" description="Add a taxable brokerage, IRA, or 401(k), then return here to import its statement." />}
+          {importError && <div className="inline-error">{importError}</div>}
         </section>
       )}
 
       {lastImport && (
-        <section className={`reconciliation-banner${lastImport.reconciliation.difference_count ? ' adjusted' : ''}`}>
+        <section ref={importResultRef} className={`reconciliation-banner${lastImport.provider === 'robinhood' && lastImport.reconciliation.difference_count ? ' adjusted' : ''}`}>
           <ShieldCheck size={21} />
           <div>
-            <strong>{lastImport.reconciliation.difference_count ? 'Statement values used to correct differences' : 'Statement matched'}</strong>
-            <span>{explainReconciliation(lastImport.reconciliation)}</span>
-            <small>{lastImport.history_backfill.point_count} daily account values calculated. {lastImport.history_backfill.provisional_count ?? 0} dates after {statementDate(lastImport.statement_date)} are estimates using those holdings and Yahoo closing prices. Your next statement will confirm or revise them.</small>
-            {lastImport.reconciliation.quantity_differences.length > 0 && <ul>{lastImport.reconciliation.quantity_differences.slice(0, 5).map(item => <li key={item.symbol}><b>{item.symbol}</b>: calculated {item.calculated_quantity.toLocaleString()}, statement {item.statement_quantity.toLocaleString()}</li>)}</ul>}
-            {Math.abs(lastImport.reconciliation.cash_difference) > 0.02 && <small>Cash reconciliation adjustment: {money.format(lastImport.reconciliation.cash_difference)}</small>}
+            <strong>{lastImport.provider === 'robinhood' ? (lastImport.reconciliation.difference_count ? 'Statement values used to correct differences' : 'Statement matched') : 'CSV holdings anchor saved'}</strong>
+            <span>{explainReconciliation(lastImport.reconciliation, lastImport.provider)}</span>
+            <small>{lastImport.history_backfill.point_count} daily account values calculated. {lastImport.provider === 'robinhood' ? `${lastImport.history_backfill.provisional_count ?? 0} dates after ${statementDate(lastImport.statement_date)} are estimates until activity from the next Robinhood statement can reconcile them.` : `${lastImport.history_backfill.projected_count ?? 0} dates are estimates based on the preceding CSV holdings snapshot and Yahoo closing prices.`}</small>
+            {lastImport.provider === 'robinhood' && lastImport.reconciliation.quantity_differences.length > 0 && <ul>{lastImport.reconciliation.quantity_differences.slice(0, 5).map(item => <li key={item.symbol}><b>{item.symbol}</b>: calculated {item.calculated_quantity.toLocaleString()}, statement {item.statement_quantity.toLocaleString()}</li>)}</ul>}
+            {lastImport.provider === 'robinhood' && Math.abs(lastImport.reconciliation.cash_difference) > 0.02 && <small>Cash reconciliation adjustment: {money.format(lastImport.reconciliation.cash_difference)}</small>}
           </div>
           <button className="icon-button" onClick={() => setLastImport(null)} aria-label="Dismiss reconciliation result"><X size={17} /></button>
         </section>
       )}
 
-      <section className="panel">
+      <section className="panel hero-panel investment-history-panel">
         <div className="panel-heading split">
-          <div><p className="eyebrow">Current portfolio</p><h2>Holdings</h2><p>{visible.length} positions · {money.format(total)}</p></div>
-          <div className="portfolio-actions">
-            <select value={filter} onChange={event => setFilter(event.target.value)}><option value="all">All investment accounts</option>{accounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}</select>
-            <button className="button primary" onClick={() => { if (filter !== 'all') { const selected = accounts.find(account => account.id === filter); setAccountId(filter); setProvider(brokerageProviderForAccount(selected)); } setFile(null); setShowImport(true); }}><FileUp size={17} /> Add new statement</button>
-          </div>
+          <div><p className="eyebrow">Investment history</p><h2>{selectedAccount ? `${selectedAccount.name} over time` : 'All investments over time'}</h2><p>{selectedAccount ? 'Account holdings valued from statement anchors and daily market closes.' : `${accounts.length} investment accounts · ${money.format(portfolioTotal)}`}</p></div>
+          <button className="button primary" onClick={openImporter}><FileUp size={17} /> Add new statement</button>
         </div>
-        {visible.length ? <HoldingsTable holdings={visible} showAccount={filter === 'all'} /> : <EmptyState title="No holdings imported" description="Add a new statement to populate this portfolio." action={<button className="button primary" onClick={() => setShowImport(true)}><FileUp size={17} /> Add new statement</button>} />}
+        <div className="investment-history-toolbar">
+          <select value={filter} onChange={event => chooseFilter(event.target.value)} aria-label="Investment history account">
+            <option value="all">All investments</option>
+            {accounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}
+          </select>
+          <button type="button" className={`benchmark-toggle${compareSpy ? ' active' : ''}`} aria-pressed={compareSpy} onClick={() => setCompareSpy(current => !current)}><LineChart size={16} /> Compare to SPY</button>
+          <div className="range-control">{(['1M', '3M', '1Y', 'ALL'] as RangeKey[]).map(item => <button key={item} className={range === item ? 'active' : ''} onClick={() => setRange(item)}>{item}</button>)}</div>
+        </div>
+        {historyError && <div className="inline-error">{historyError}</div>}
+        {historyLoading ? <div className="loading compact"><RefreshCw className="spin" /> Loading investment history…</div> : chartPoints.length ? (
+          <>
+            <div className={`chart-summary${compareSpy ? ' benchmark-summary' : ''}`}>
+              <div><span>Latest value</span><strong>{money.format(chartPoints.at(-1)!.value)}</strong></div>
+              {compareSpy && latestComparison ? <>
+                <div><span>Your growth</span><strong className={latestComparison.portfolio_growth < 0 ? 'negative' : 'positive'}>{percent.format(latestComparison.portfolio_growth)}</strong></div>
+                <div><span>SPY growth</span><strong className={latestComparison.benchmark_growth < 0 ? 'negative' : 'positive'}>{percent.format(latestComparison.benchmark_growth)}</strong></div>
+                <div><span>Difference</span><strong className={latestComparison.portfolio_growth - latestComparison.benchmark_growth < 0 ? 'negative' : 'positive'}>{percent.format(latestComparison.portfolio_growth - latestComparison.benchmark_growth)}</strong></div>
+              </> : <div><span>Balance growth</span><strong className={change && change.amount < 0 ? 'negative' : 'positive'}>{change ? percent.format(change.percent) : '—'}</strong><small>{change ? money.format(change.amount) : 'Needs comparable history'}</small></div>}
+            </div>
+            {compareSpy && comparison.length ? <BenchmarkComparisonChart points={comparison} /> : <WealthHistoryChart points={chartPoints} />}
+            {compareSpy && benchmarkLoading && <div className="benchmark-note"><RefreshCw className="spin" size={13} /> Loading SPY adjusted closes from Yahoo…</div>}
+            {compareSpy && benchmarkError && <div className="inline-error">{benchmarkError}</div>}
+            {compareSpy && comparison.length > 0 && <div className="benchmark-note"><CircleDollarSign size={14} /> SPY uses Yahoo adjusted closes. Your line is balance growth, so deposits and withdrawals affect the comparison.</div>}
+            {incomplete && !selectedAccount && <div className="coverage-warning"><CircleDollarSign size={18} /><span>The combined line begins once every currently tracked investment account has a value. Select an account below to see its full available history.</span></div>}
+          </>
+        ) : <EmptyState title="History begins with your first statement" description="Import a brokerage statement to create the first investment anchor." action={<button className="button primary" onClick={openImporter}><FileUp size={17} /> Add new statement</button>} />}
       </section>
 
       <section className="panel">
-        <div className="panel-heading"><p className="eyebrow">Audit trail</p><h2>Statement history</h2></div>
-        {visibleImports.length ? <div className="import-history">{visibleImports.map(item => <div key={item.id}><div className="file-badge"><FileUp size={18} /></div><div><strong>{item.account_name}</strong><span>{item.provider} · {item.source_file_name}</span><small>{explainReconciliation(item.reconciliation)}</small></div><span>{item.statement_date}</span><strong>{money.format(item.total_value)}</strong></div>)}</div> : <EmptyState title="No statements yet" description="Every successful import will appear here with its original date, reconciliation, and total." />}
+        <div className="panel-heading split">
+          <div><p className="eyebrow">Account breakdown</p><h2>Investment accounts</h2><p>Choose an account to see its own time series and current holdings.</p></div>
+          {selectedAccount && <button className="button secondary" onClick={() => chooseFilter('all')}><BarChart3 size={16} /> View combined</button>}
+        </div>
+        {accounts.length ? <div className="account-list">{accounts.map((account, index) => <AccountRow key={account.id} account={account} max={accountMax} colorIndex={index} selected={selectedAccount?.id === account.id} actionLabel={`Show ${account.name} investment history and holdings`} onClick={() => chooseFilter(account.id)} />)}</div> : <EmptyState title="No investment accounts yet" description="Add a brokerage, IRA, or 401(k) account to begin." />}
+      </section>
+
+      {selectedAccount && <section className="panel">
+        <div className="panel-heading split">
+          <div><p className="eyebrow">Account holdings</p><h2>{selectedAccount.name}</h2><p>{selectedHoldings.length} positions · {money.format(selectedHoldings.reduce((sum, holding) => sum + holding.current_value, 0))}</p></div>
+          <button className="button secondary" onClick={openImporter}><FileUp size={17} /> Add statement</button>
+        </div>
+        {selectedHoldings.length ? <HoldingsTable holdings={selectedHoldings} /> : <EmptyState title="No holdings imported" description="Add a new statement to populate this account." action={<button className="button primary" onClick={openImporter}><FileUp size={17} /> Add new statement</button>} />}
+      </section>}
+
+      <section className="panel">
+        <div className="panel-heading"><p className="eyebrow">Audit trail</p><h2>{selectedAccount ? `${selectedAccount.name} statements` : 'Statement history'}</h2></div>
+        {visibleImports.length ? <div className="import-history">{visibleImports.map(item => <div key={item.id}><div className="file-badge"><FileUp size={18} /></div><div><strong>{item.account_name}</strong><span>{item.provider} · {item.source_file_name}</span><small>{explainReconciliation(item.reconciliation, item.provider)}</small></div><span>{item.statement_date}</span><strong>{money.format(item.total_value)}</strong></div>)}</div> : <EmptyState title="No statements yet" description="Every successful import will appear here with its original date, reconciliation, and total." />}
       </section>
     </div>
   );

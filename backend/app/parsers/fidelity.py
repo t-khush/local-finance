@@ -16,7 +16,75 @@ def _optional_money(value: str, label: str) -> Decimal | None:
     return parse_decimal(value, label)
 
 
-def parse_fidelity_csv(text: str, statement_date: str) -> ParsedStatement:
+def _choose_account(
+    grouped_rows: dict[tuple[str, str], list[list[str]]],
+    target_account_name: str | None,
+    target_account_type: str | None,
+) -> tuple[str, str]:
+    keys = list(grouped_rows)
+    if len(keys) == 1:
+        return keys[0]
+    if not target_account_name and not target_account_type:
+        raise StatementParseError(
+            "This Fidelity CSV contains multiple accounts. "
+            "Import one account at a time."
+        )
+
+    target_name = normalize_header(target_account_name or "")
+    exact = [key for key in keys if normalize_header(key[1]) == target_name]
+    if len(exact) == 1:
+        return exact[0]
+
+    def source_name(key: tuple[str, str]) -> str:
+        return normalize_header(key[1])
+
+    matchers = {
+        "taxable_brokerage": lambda value: any(
+            token in value for token in ("individual", "tod", "brokerage")
+        ),
+        "roth_ira": lambda value: "roth" in value,
+        "traditional_ira": lambda value: "ira" in value and "roth" not in value,
+        "401k": lambda value: any(
+            token in value for token in ("401", "workplace", "retirement")
+        ),
+    }
+    matcher = matchers.get(target_account_type or "")
+    matched = [key for key in keys if matcher and matcher(source_name(key))]
+    if len(matched) == 1:
+        return matched[0]
+
+    if target_account_type == "401k":
+        retail_tokens = (
+            "individual",
+            "tod",
+            "brokerage",
+            "ira",
+            "hsa",
+            "healthsavings",
+        )
+        workplace = [
+            key
+            for key in keys
+            if not any(token in source_name(key) for token in retail_tokens)
+        ]
+        if len(workplace) == 1:
+            return workplace[0]
+
+    labels = sorted({key[1] or "Unnamed Fidelity account" for key in keys})
+    target = target_account_name or target_account_type or "the selected account"
+    raise StatementParseError(
+        f"This Fidelity CSV contains multiple accounts, but Local Finance could not "
+        f"determine which one belongs to {target}. Available Fidelity labels: "
+        f"{', '.join(labels)}."
+    )
+
+
+def parse_fidelity_csv(
+    text: str,
+    statement_date: str,
+    target_account_name: str | None = None,
+    target_account_type: str | None = None,
+) -> ParsedStatement:
     if not text.strip():
         raise StatementParseError("The Fidelity CSV is empty.")
     first_line = next(line for line in text.splitlines() if line.strip())
@@ -44,22 +112,28 @@ def parse_fidelity_csv(text: str, statement_date: str) -> ParsedStatement:
         index = indexes.get(header)
         return row[index].strip() if index is not None and index < len(row) else ""
 
-    positions: list[Position] = []
-    account_names: set[str] = set()
-    account_numbers: set[str] = set()
+    grouped_rows: dict[tuple[str, str], list[list[str]]] = {}
     for row in rows[header_index + 1 :]:
         raw_symbol = value(row, "symbol")
-        current_value = value(row, "currentvalue")
         if not raw_symbol:
             continue
+        key = (value(row, "accountnumber"), value(row, "accountname"))
+        grouped_rows.setdefault(key, []).append(row)
+
+    if not grouped_rows:
+        raise StatementParseError("No Fidelity positions were found.")
+    selected_key = _choose_account(
+        grouped_rows, target_account_name, target_account_type
+    )
+
+    positions: list[Position] = []
+    for row in grouped_rows[selected_key]:
+        raw_symbol = value(row, "symbol")
+        current_value = value(row, "currentvalue")
         if not current_value:
             raise StatementParseError(
                 f"The Fidelity holding {raw_symbol} is missing its current value."
             )
-        if value(row, "accountname"):
-            account_names.add(value(row, "accountname"))
-        if value(row, "accountnumber"):
-            account_numbers.add(value(row, "accountnumber"))
 
         market_value = parse_decimal(current_value, "current value")
         raw_quantity = value(row, "quantity")
@@ -95,14 +169,9 @@ def parse_fidelity_csv(text: str, statement_date: str) -> ParsedStatement:
 
     if not positions:
         raise StatementParseError("No Fidelity positions were found.")
-    if len(account_numbers) > 1 or len(account_names) > 1:
-        raise StatementParseError(
-            "This Fidelity CSV contains multiple accounts. "
-            "Import one account at a time."
-        )
     return ParsedStatement(
         statement_date=statement_date,
         positions=tuple(positions),
         total_value=sum((position.market_value for position in positions), Decimal(0)),
-        source_account_name=next(iter(account_names), None),
+        source_account_name=selected_key[1] or None,
     )

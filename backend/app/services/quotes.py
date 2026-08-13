@@ -212,5 +212,62 @@ async def fetch_historical_prices(
     return prices, errors
 
 
+async def fetch_benchmark_prices(
+    symbol: str, start_date: str, end_date: str
+) -> list[HistoricalPrice]:
+    """Fetch Yahoo adjusted closes for a market benchmark."""
+    start = date.fromisoformat(start_date)
+    end = date.fromisoformat(end_date)
+    if end < start:
+        raise ValueError("Benchmark end date must not be before its start date.")
+    period1 = int(datetime.combine(start, time.min, tzinfo=UTC).timestamp())
+    period2 = int(
+        datetime.combine(end + timedelta(days=1), time.min, tzinfo=UTC).timestamp()
+    )
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.get(
+            f"{YAHOO_CHART_URL}{to_yahoo_symbol(symbol)}",
+            params={
+                "interval": "1d",
+                "period1": period1,
+                "period2": period2,
+                "events": "history",
+            },
+            headers={"User-Agent": "local-finance/0.1 (self-hosted)"},
+        )
+        response.raise_for_status()
+        result = response.json().get("chart", {}).get("result") or []
+    if not result:
+        raise ValueError("No benchmark history returned")
+    timestamps = result[0].get("timestamp") or []
+    indicators = result[0].get("indicators", {})
+    adjusted_groups = indicators.get("adjclose") or []
+    adjusted = adjusted_groups[0].get("adjclose") if adjusted_groups else []
+    quote_groups = indicators.get("quote") or []
+    closes = quote_groups[0].get("close") if quote_groups else []
+    values = adjusted if adjusted and len(adjusted) == len(timestamps) else closes
+    prices = []
+    for timestamp, close in zip(timestamps, values, strict=False):
+        if close is None:
+            continue
+        price = Decimal(str(close))
+        if price <= 0:
+            continue
+        current_date = quote_date(int(timestamp))
+        if start_date <= current_date <= end_date:
+            prices.append(
+                HistoricalPrice(
+                    symbol=symbol,
+                    price_date=current_date,
+                    price=price,
+                    timestamp=int(timestamp),
+                    provider="yahoo-adjusted",
+                )
+            )
+    if not prices:
+        raise ValueError("No usable benchmark closes returned")
+    return prices
+
+
 def quote_date(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp, tz=UTC).date().isoformat()

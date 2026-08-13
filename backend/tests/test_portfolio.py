@@ -1,5 +1,5 @@
 import asyncio
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -18,6 +18,7 @@ from backend.app.schemas import (
 from backend.app.services.bank_connections import list_transactions
 from backend.app.services.portfolio import (
     add_manual_snapshot,
+    benchmark_history,
     create_account,
     create_account_with_statement,
     dashboard,
@@ -26,11 +27,13 @@ from backend.app.services.portfolio import (
     history,
     import_statement,
     list_accounts,
+    list_holdings,
     list_imports,
     rebuild_account_history,
+    refresh_prices,
     update_account,
 )
-from backend.app.services.quotes import HistoricalPrice
+from backend.app.services.quotes import HistoricalPrice, Quote
 from backend.app.services.transactions import (
     create_manual_transaction,
     delete_manual_transaction,
@@ -83,6 +86,58 @@ def test_overall_history_marks_partial_account_coverage():
     assert points[-1]["complete"] is True
 
 
+def test_investment_history_excludes_banks_and_cards():
+    brokerage = account("Brokerage")
+    checking = create_account(
+        AccountCreate(
+            name="Checking",
+            institution="Test Bank",
+            account_type="checking",
+        )
+    )
+    add_manual_snapshot(brokerage["id"], SnapshotCreate(date="2026-08-01", value=100))
+    add_manual_snapshot(checking["id"], SnapshotCreate(date="2026-08-01", value=500))
+
+    investment = history(investment_only=True)
+
+    assert investment["account_count"] == 1
+    assert investment["points"][-1]["value"] == 100
+    with pytest.raises(KeyError, match="Account not found"):
+        history(checking["id"], investment_only=True)
+
+
+def test_returns_spy_benchmark_history_from_yahoo_adjusted_closes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def fake_benchmark(symbol: str, start_date: str, end_date: str):
+        assert (symbol, start_date, end_date) == (
+            "SPY",
+            "2026-08-01",
+            "2026-08-03",
+        )
+        return [
+            HistoricalPrice(
+                "SPY",
+                "2026-08-03",
+                Decimal("650.25"),
+                1,
+                "yahoo-adjusted",
+            )
+        ]
+
+    monkeypatch.setattr(
+        "backend.app.services.portfolio.fetch_benchmark_prices", fake_benchmark
+    )
+    result = asyncio.run(benchmark_history("2026-08-01", "2026-08-03"))
+
+    assert result == {
+        "symbol": "SPY",
+        "provider": "yahoo",
+        "price_type": "adjusted_close",
+        "points": [{"date": "2026-08-03", "value": 650.25}],
+    }
+
+
 def test_import_retains_original_file_and_replaces_same_date_snapshot():
     fidelity = account("Fidelity Brokerage")
     first = b"""Account number,Account name,Symbol,Description,Quantity,Last price,Current value,Type
@@ -98,6 +153,75 @@ REDACTED,Individual,VTI,Vanguard,1,$100,$100,Cash
     second = first.replace(b"$100,$100", b"$125,$125")
     import_statement(fidelity["id"], "fidelity", "corrected.csv", second, "2026-08-03")
     assert history(fidelity["id"])["points"][-1]["value"] == 125
+
+
+def test_import_selects_target_account_from_combined_fidelity_csv():
+    fidelity = account("Fidelity Brokerage")
+    combined = b"""Account number,Account name,Symbol,Description,Quantity,Last price,Current value,Type
+1,Individual - TOD,VTI,Vanguard,2,$100,$200,Cash
+2,ROTH IRA,VXUS,Vanguard,3,$50,$150,Cash
+3,META PLATFORMS,59101F100,Target fund,4,$25,$100,
+4,Health Savings Account,FXAIX,Fidelity 500,5,$20,$100,Cash
+"""
+
+    result = import_statement(
+        fidelity["id"], "fidelity", "combined.csv", combined, "2026-08-13"
+    )
+
+    assert result["source_account_name"] == "Individual - TOD"
+    assert result["position_count"] == 1
+    assert result["total_value"] == 200
+    assert list_holdings(fidelity["id"])[0]["symbol"] == "VTI"
+
+
+def test_current_holdings_and_price_refresh_use_only_latest_statement(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    brokerage = account("Monthly brokerage")
+    first_date = (date.today() - timedelta(days=32)).isoformat()
+    second_date = (date.today() - timedelta(days=1)).isoformat()
+    first = ParsedStatement(
+        statement_date=first_date,
+        positions=(
+            Position("ACME", "Acme", Decimal("10"), Decimal("10"), Decimal("100")),
+        ),
+        total_value=Decimal("100"),
+    )
+    second = ParsedStatement(
+        statement_date=second_date,
+        positions=(
+            Position("ACME", "Acme", Decimal("12"), Decimal("15"), Decimal("180")),
+        ),
+        total_value=Decimal("180"),
+    )
+    import_statement(brokerage["id"], "robinhood", "first.pdf", b"first", None, first)
+    import_statement(
+        brokerage["id"], "robinhood", "second.pdf", b"second", None, second
+    )
+
+    holdings = list_holdings(brokerage["id"])
+    assert len(holdings) == 1
+    assert holdings[0]["statement_date"] == second_date
+    assert holdings[0]["quantity"] == 12
+    assert holdings[0]["current_value"] == 180
+
+    quote_timestamp = int(
+        datetime.combine(date.today(), time(hour=20), tzinfo=UTC).timestamp()
+    )
+
+    async def fake_quotes(symbols: list[str]):
+        assert symbols == ["ACME"]
+        return [Quote("ACME", Decimal("20"), quote_timestamp, "test")], []
+
+    monkeypatch.setattr("backend.app.services.portfolio.fetch_quotes", fake_quotes)
+    result = asyncio.run(refresh_prices())
+
+    assert result["updated_count"] == 1
+    assert list_holdings(brokerage["id"])[0]["current_value"] == 240
+    latest_point = history(brokerage["id"])["points"][-1]
+    assert latest_point["date"] == date.today().isoformat()
+    assert latest_point["source"] == "provisional"
+    assert latest_point["value"] == 240
 
 
 def test_empty_transaction_list_is_a_valid_dashboard_state():
@@ -493,8 +617,14 @@ def test_rebuilds_finalized_and_provisional_daily_history(
 ):
     brokerage = account("Robinhood")
     today = date.today()
-    first_date = (today - timedelta(days=8)).isoformat()
-    second_date = (today - timedelta(days=3)).isoformat()
+    latest_price_date = today - timedelta(days=1)
+    while latest_price_date.weekday() >= 5:
+        latest_price_date -= timedelta(days=1)
+    second_anchor_date = latest_price_date - timedelta(days=4)
+    while second_anchor_date.weekday() >= 5:
+        second_anchor_date -= timedelta(days=1)
+    first_date = (second_anchor_date - timedelta(days=5)).isoformat()
+    second_date = second_anchor_date.isoformat()
     first = ParsedStatement(
         statement_date=first_date,
         positions=(
@@ -549,7 +679,7 @@ def test_rebuilds_finalized_and_provisional_daily_history(
         values = []
         current = date.fromisoformat(start)
         while current <= date.fromisoformat(end):
-            if current.weekday() < 5:
+            if current.weekday() < 5 and current <= latest_price_date:
                 values.append(
                     HistoricalPrice(
                         "ACME",
@@ -570,6 +700,191 @@ def test_rebuilds_finalized_and_provisional_daily_history(
     assert result["status"] == "ready"
     assert any(point["source"] == "reconstructed" for point in points)
     assert any(point["source"] == "provisional" for point in points)
+    assert points[-1]["date"] == latest_price_date.isoformat()
     statement_point = next(point for point in points if point["date"] == second_date)
     assert statement_point["source"] == "statement"
     assert statement_point["value"] == 170
+
+
+@pytest.mark.parametrize("provider", ["fidelity", "schwab"])
+def test_csv_anchors_project_across_gaps_in_any_import_order_and_carry_prices(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+):
+    brokerage = account(f"{provider.title()} Brokerage")
+    first = ParsedStatement(
+        statement_date="2026-01-02",
+        positions=(
+            Position("ACME", "Acme", Decimal("2"), Decimal("10"), Decimal("20")),
+            Position(
+                "037833100",
+                "Unpriced fund",
+                Decimal("1"),
+                Decimal("7"),
+                Decimal("7"),
+            ),
+            Position(
+                "-ACME-CALL",
+                "Acme call",
+                Decimal("-1"),
+                Decimal("1"),
+                Decimal("-100"),
+                asset_type="option",
+            ),
+            Position(
+                "CASH-USD",
+                "Cash",
+                Decimal("5"),
+                Decimal("1"),
+                Decimal("5"),
+                asset_type="cash",
+            ),
+        ),
+        total_value=Decimal("-68"),
+    )
+    second = ParsedStatement(
+        statement_date="2026-03-02",
+        positions=(
+            Position("ACME", "Acme", Decimal("3"), Decimal("15"), Decimal("45")),
+            Position(
+                "037833100",
+                "Unpriced fund",
+                Decimal("1"),
+                Decimal("7"),
+                Decimal("7"),
+            ),
+            Position(
+                "CASH-USD",
+                "Cash",
+                Decimal("10"),
+                Decimal("1"),
+                Decimal("10"),
+                asset_type="cash",
+            ),
+        ),
+        total_value=Decimal("62"),
+    )
+
+    # Later exports may be uploaded first; rebuild order comes from their dates.
+    later = import_statement(
+        brokerage["id"], provider, "march.csv", b"march", None, second
+    )
+    earlier = import_statement(
+        brokerage["id"], provider, "january.csv", b"january", None, first
+    )
+
+    async def fake_history(symbols: list[str], start: str, end: str):
+        assert symbols == ["ACME"]
+        return [
+            HistoricalPrice("ACME", "2026-01-05", Decimal("12"), 1),
+            HistoricalPrice("ACME", "2026-02-27", Decimal("14"), 2),
+            HistoricalPrice("ACME", "2026-03-03", Decimal("20"), 3),
+            HistoricalPrice("ACME", "2026-03-04", Decimal("21"), 4),
+        ], []
+
+    monkeypatch.setattr(
+        "backend.app.services.portfolio.fetch_historical_prices", fake_history
+    )
+    result = asyncio.run(rebuild_account_history(brokerage["id"], later["id"]))
+
+    points = {point["date"]: point for point in history(brokerage["id"])["points"]}
+    assert result["projected_count"] > 30
+    assert result["provisional_count"] == 0
+    assert points["2026-01-05"]["value"] == -64
+    # Jan 6 has no quote, so it carries Jan 5's close instead of jumping back
+    # to the CSV's $10 statement price.
+    assert points["2026-01-06"]["value"] == -64
+    assert points["2026-02-27"]["value"] == -60
+    assert points["2026-02-27"]["source"] == "projected"
+    assert points["2026-02-27"]["anchor_date"] == "2026-01-02"
+    assert points["2026-02-27"]["anchor_provider"] == provider
+    assert points["2026-03-02"]["value"] == 62
+    assert points["2026-03-02"]["source"] == "statement"
+    assert points["2026-03-03"]["value"] == 77
+    assert points["2026-03-03"]["anchor_date"] == "2026-03-02"
+
+    with connect() as connection:
+        projected = connection.execute(
+            """SELECT import_id FROM account_snapshots
+               WHERE account_id = ? AND snapshot_date = '2026-02-27'
+                 AND source = 'projected'""",
+            (brokerage["id"],),
+        ).fetchone()
+    assert projected["import_id"] == earlier["id"]
+
+
+@pytest.mark.parametrize("provider", ["fidelity", "schwab"])
+def test_csv_holding_changes_are_expected_anchor_updates(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+):
+    brokerage = account(f"{provider.title()} Changes")
+    first = ParsedStatement(
+        statement_date="2026-01-02",
+        positions=(
+            Position("ACME", "Acme", Decimal("1"), Decimal("10"), Decimal("10")),
+        ),
+        total_value=Decimal("10"),
+    )
+    second = ParsedStatement(
+        statement_date="2026-02-02",
+        positions=(
+            Position("ACME", "Acme", Decimal("2"), Decimal("12"), Decimal("24")),
+        ),
+        total_value=Decimal("24"),
+    )
+    import_statement(brokerage["id"], provider, "first.csv", b"first", None, first)
+    imported = import_statement(
+        brokerage["id"], provider, "second.csv", b"second", None, second
+    )
+
+    assert imported["reconciliation"]["status"] == "anchor_only"
+    assert imported["reconciliation"]["difference_count"] == 1
+    assert "authoritative CSV holdings anchor" in imported["reconciliation"]["message"]
+
+    async def fake_history(symbols: list[str], start: str, end: str):
+        return [HistoricalPrice("ACME", "2026-02-03", Decimal("13"), 1)], []
+
+    monkeypatch.setattr(
+        "backend.app.services.portfolio.fetch_historical_prices", fake_history
+    )
+    result = asyncio.run(rebuild_account_history(brokerage["id"], imported["id"]))
+    assert result["status"] == "ready"
+    assert result["projected_count"] > 0
+
+
+def test_daily_quote_refresh_keeps_csv_anchor_provenance(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    fidelity = account("Fidelity")
+    statement_date = (date.today() - timedelta(days=1)).isoformat()
+    parsed = ParsedStatement(
+        statement_date=statement_date,
+        positions=(
+            Position("ACME", "Acme", Decimal("2"), Decimal("10"), Decimal("20")),
+        ),
+        total_value=Decimal("20"),
+    )
+    imported = import_statement(
+        fidelity["id"], "fidelity", "positions.csv", b"positions", None, parsed
+    )
+    quote_timestamp = int(
+        datetime.combine(date.today(), time(hour=20), tzinfo=UTC).timestamp()
+    )
+
+    async def fake_quotes(symbols: list[str]):
+        assert symbols == ["ACME"]
+        return [Quote("ACME", Decimal("12"), quote_timestamp, "test")], []
+
+    monkeypatch.setattr("backend.app.services.portfolio.fetch_quotes", fake_quotes)
+    asyncio.run(refresh_prices())
+
+    latest = history(fidelity["id"])["points"][-1]
+    assert latest["value"] == 24
+    assert latest["source"] == "projected"
+    assert latest["anchor_date"] == statement_date
+    with connect() as connection:
+        snapshot = connection.execute(
+            """SELECT import_id FROM account_snapshots
+               WHERE account_id = ? AND snapshot_date = ? AND source = 'projected'""",
+            (fidelity["id"], date.today().isoformat()),
+        ).fetchone()
+    assert snapshot["import_id"] == imported["id"]

@@ -9,7 +9,8 @@ an Actual Budget server.
 
 - Overall net worth, assets, liabilities, and investment totals
 - Click-through account pages with account-level time-series charts and holdings
-- Aggregate net-worth history with account-scoped portfolio navigation
+- Combined investment history with account-scoped time series and holdings
+- Optional SPY growth comparison using Yahoo Finance adjusted closes
 - Explicit incomplete-history warnings and comparable-growth safeguards
 - Robinhood monthly statement PDF import
 - Fidelity positions CSV import
@@ -82,7 +83,9 @@ or personal holdings.
 3. Repeat statement imports monthly from **Investments**. Each statement becomes
    an exact, dated account value. Robinhood statements also rebuild the daily
    values between statements from confirmed activity and historical prices.
-4. Select an individual account—or all accounts—from the Overview chart.
+4. Open **Investments** for the combined time series, or select an account for
+   its own history and current holdings. Toggle **Compare to SPY** for a
+   normalized growth comparison.
 5. Refresh prices to value the latest known holdings with end-of-day quotes.
 6. Open **Transactions → Add transaction** to record a purchase, payment, or
    deposit for budgeting without changing account balances or net worth.
@@ -139,9 +142,12 @@ Image-only PDFs need local OCR before import.
 
 ### Fidelity
 
-Export one account at a time. Account numbers are ignored. Account name is used
-only as import metadata; the destination account you select controls ownership.
-Money-market rows become `CASH-USD`. Options and negative positions are retained.
+Single-account and combined Fidelity exports are supported. For a combined
+export, Local Finance selects the source section matching the destination
+account's name and type; you can upload the same file separately to Brokerage,
+Roth IRA, and 401(k) destinations. Account numbers are used only transiently to
+separate sections and are never stored as account metadata. Money-market rows
+become `CASH-USD`. Options and negative positions are retained.
 
 The Fidelity positions CSV is a dated holdings snapshot, not transaction
 history. It provides an exact value on the export date and estimated daily
@@ -206,6 +212,11 @@ Quotes are cached permanently as daily price observations. Robinhood imports
 also request historical closes for between-statement reconstruction. Original
 statement prices and values are never overwritten.
 
+The Investments comparison downloads SPY adjusted closes from Yahoo for the
+visible portfolio period. It compares percentage balance growth, not
+cash-flow-adjusted investment returns, so deposits and withdrawals can affect
+the Local Finance line.
+
 ## Development
 
 Backend:
@@ -257,6 +268,12 @@ tailnet.
 
 ## Roadmap
 
+- Fidelity and Schwab statement/activity parsers, using sample statements to
+  replace position-only CSV estimates with dated buys, sells, income, and cash
+  movements
+- Order-independent statement imports: allow missing months and late backfills,
+  detect uncovered statement periods, then re-reconcile and rebuild every later
+  anchor whenever an older statement is added
 - Cash-flow-adjusted investment performance and contribution attribution
 - Monte Carlo and historical-sequence retirement simulations
 - Tax-aware account withdrawal ordering
