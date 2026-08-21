@@ -28,6 +28,7 @@ import {
 import { type DragEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { api } from './api';
+import { accountFreshness } from './accountFreshness';
 import {
   CategoryBreakdownChart,
   MonthlySpendingChart,
@@ -41,7 +42,7 @@ import {
   filterHistory,
   type RangeKey,
 } from './history';
-import { type AppRoute, overviewRoute, parseRoute, routeUrl, type View } from './routes';
+import { accountsRoute, type AppRoute, overviewRoute, parseRoute, routeUrl, type View } from './routes';
 import {
   availableTransactionMonths,
   currentMonthKey,
@@ -318,15 +319,15 @@ function App() {
   };
 
   const openAccountDetail = (accountId: string) => {
-    commitRoute({ ...overviewRoute(), accountId });
+    commitRoute({ ...accountsRoute(), accountId });
   };
 
   const closeAccountDetail = () => {
     const state = window.history.state as { localFinance?: boolean; from?: string } | null;
-    if (state?.localFinance && state.from === '/overview') {
+    if (state?.localFinance && state.from === '/accounts') {
       window.history.back();
     } else {
-      commitRoute(overviewRoute(), true);
+      commitRoute(accountsRoute(), true);
     }
   };
 
@@ -381,6 +382,7 @@ function App() {
         </div>
         <nav>
           <NavItem active={view === 'overview'} icon={<LayoutDashboard />} label="Overview" onClick={() => navigate('overview')} />
+          <NavItem active={view === 'accounts'} icon={<Building2 />} label="Accounts" onClick={() => navigate('accounts')} />
           <NavItem active={view === 'investments'} icon={<BarChart3 />} label="Investments" onClick={() => navigate('investments')} />
           <NavItem active={view === 'planning'} icon={<Target />} label="Planning" onClick={() => navigate('planning')} />
           <NavItem active={view === 'transactions'} icon={<WalletCards />} label="Transactions" onClick={() => navigate('transactions')} />
@@ -410,7 +412,7 @@ function App() {
           <div className="loading"><RefreshCw className="spin" /> Building your financial picture…</div>
         ) : (
           <>
-            {view === 'overview' && dashboard && selectedAccount && (
+            {view === 'accounts' && dashboard && selectedAccount && (
               <AccountDetail
                 account={selectedAccount}
                 holdings={holdings.filter(item => item.account_id === selectedAccount.id)}
@@ -418,15 +420,21 @@ function App() {
                 onBack={closeAccountDetail}
                 onViewPortfolio={openAccountPortfolio}
                 onUpdated={load}
-                onDeleted={async () => { commitRoute(overviewRoute(), true); await load(); flash(`${selectedAccount.name} deleted.`); }}
+                onDeleted={async () => { commitRoute(accountsRoute(), true); await load(); flash(`${selectedAccount.name} deleted.`); }}
                 onError={setError}
               />
             )}
-            {view === 'overview' && dashboard && !selectedAccount && (
+            {view === 'overview' && dashboard && (
               <Overview
                 dashboard={dashboard}
                 history={history ?? dashboard.history}
                 setHistory={setHistory}
+                onAddAccount={() => setShowAccountForm(true)}
+              />
+            )}
+            {view === 'accounts' && dashboard && !selectedAccount && (
+              <Accounts
+                accounts={dashboard.accounts}
                 onAddAccount={() => setShowAccountForm(true)}
                 onSelectAccount={openAccountDetail}
               />
@@ -465,7 +473,7 @@ function NavItem({ active, icon, label, onClick }: { active: boolean; icon: Reac
   return <button className={active ? 'active' : ''} onClick={onClick}>{icon}<span>{label}</span></button>;
 }
 
-function Overview({ dashboard, history, setHistory, onAddAccount, onSelectAccount }: { dashboard: Dashboard; history: History; setHistory: (value: History) => void; onAddAccount: () => void; onSelectAccount: (accountId: string) => void }) {
+function Overview({ dashboard, history, setHistory, onAddAccount }: { dashboard: Dashboard; history: History; setHistory: (value: History) => void; onAddAccount: () => void }) {
   const [range, setRange] = useState<RangeKey>('ALL');
   const [accountId, setAccountId] = useState('all');
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -523,17 +531,32 @@ function Overview({ dashboard, history, setHistory, onAddAccount, onSelectAccoun
           <EmptyState title="History begins with your first snapshot" description="Import a brokerage statement or add a current balance to start your timeline." action={<button className="button primary" onClick={onAddAccount}><Plus size={17} /> Add your first account</button>} />
         )}
       </section>
+    </div>
+  );
+}
 
-      <section className="panel">
-        <div className="panel-heading"><p className="eyebrow">Account view</p><h2>Everything you own and owe</h2></div>
-        {dashboard.accounts.length ? <div className="account-list">{dashboard.accounts.map((account, index) => <AccountRow key={account.id} account={account} max={Math.max(...dashboard.accounts.map(item => Math.abs(item.net_worth_value)), 1)} colorIndex={index} onClick={() => onSelectAccount(account.id)} />)}</div> : <EmptyState title="No accounts yet" description="Add an investment, bank, credit card, property, or loan account." action={<button className="button primary" onClick={onAddAccount}><Plus size={17} /> Add account</button>} />}
+function Accounts({ accounts, onAddAccount, onSelectAccount }: { accounts: Account[]; onAddAccount: () => void; onSelectAccount: (accountId: string) => void }) {
+  const max = Math.max(...accounts.map(account => Math.abs(account.net_worth_value)), 1);
+  return (
+    <div className="page-stack">
+      <section className="panel accounts-panel">
+        <div className="panel-heading">
+          <p className="eyebrow">Account view</p>
+          <h2>Everything you own and owe</h2>
+          <p>Balances, freshness, and account details in one place.</p>
+        </div>
+        {accounts.length
+          ? <div className="account-list">{accounts.map((account, index) => <AccountRow key={account.id} account={account} max={max} colorIndex={index} onClick={() => onSelectAccount(account.id)} />)}</div>
+          : <EmptyState title="No accounts yet" description="Add an investment, bank, credit card, property, or loan account." action={<button className="button primary" onClick={onAddAccount}><Plus size={17} /> Add account</button>} />}
       </section>
     </div>
   );
 }
 
 function AccountRow({ account, max, colorIndex, onClick, selected = false, actionLabel }: { account: Account; max: number; colorIndex: number; onClick: () => void; selected?: boolean; actionLabel?: string }) {
-  return <button type="button" className={`account-row${selected ? ' selected' : ''}`} onClick={onClick} aria-label={actionLabel ?? `Open ${account.name} account details`} aria-pressed={actionLabel ? selected : undefined}><div className={`account-icon color-${colorIndex % 5}`}>{account.account_kind === 'liability' ? <WalletCards /> : investmentTypes.has(account.account_type) ? <BarChart3 /> : <Landmark />}</div><div className="account-identity"><strong>{account.name}</strong><span>{account.institution || account.account_type.replaceAll('_', ' ')} · {account.as_of_date || 'No snapshot'}</span></div><div className="account-bar"><i style={{ width: `${Math.max(3, Math.abs(account.net_worth_value) / max * 100)}%` }} /></div><strong className={account.net_worth_value < 0 ? 'negative' : ''}>{money.format(account.net_worth_value)}</strong><ChevronRight size={18} /></button>;
+  const freshness = accountFreshness(account.last_updated_date);
+  const institution = account.institution || account.account_type.replaceAll('_', ' ');
+  return <button type="button" className={`account-row${freshness.stale ? ' stale' : ''}${selected ? ' selected' : ''}`} onClick={onClick} aria-label={actionLabel ?? `Open ${account.name} account details`} aria-pressed={actionLabel ? selected : undefined}><div className={`account-icon color-${colorIndex % 5}`}>{account.account_kind === 'liability' ? <WalletCards /> : investmentTypes.has(account.account_type) ? <BarChart3 /> : <Landmark />}</div><div className="account-identity"><strong>{account.name}</strong><span title={account.last_updated_date ? `Source-of-truth date: ${statementDate(account.last_updated_date)}` : undefined}>{institution} · {freshness.label}</span>{freshness.stale && <small className="account-stale-note">Balance may be out of date — review and update this account.</small>}</div><div className="account-bar"><i style={{ width: `${Math.max(3, Math.abs(account.net_worth_value) / max * 100)}%` }} /></div><strong className={account.net_worth_value < 0 ? 'negative' : ''}>{money.format(account.net_worth_value)}</strong><ChevronRight size={18} /></button>;
 }
 
 function AccountDetail({ account, holdings, imports, onBack, onViewPortfolio, onUpdated, onDeleted, onError }: { account: Account; holdings: Holding[]; imports: ImportRecord[]; onBack: () => void; onViewPortfolio: (accountId: string, addStatement?: boolean) => void; onUpdated: () => Promise<void>; onDeleted: () => Promise<void>; onError: (message: string) => void }) {
@@ -546,6 +569,7 @@ function AccountDetail({ account, holdings, imports, onBack, onViewPortfolio, on
   const change = comparableChange(visiblePoints);
   const costBasisHoldings = holdings.filter(holding => holding.cost_basis != null);
   const costBasis = costBasisHoldings.reduce((sum, holding) => sum + (holding.cost_basis ?? 0), 0);
+  const freshness = accountFreshness(account.last_updated_date);
 
   useEffect(() => {
     let active = true;
@@ -564,8 +588,10 @@ function AccountDetail({ account, holdings, imports, onBack, onViewPortfolio, on
         <div className="detail-actions"><button className="button secondary" onClick={() => setEditing(true)}><Pencil size={16} /> Edit account</button>{investmentAccount && <><button className="button secondary" onClick={() => onViewPortfolio(account.id, true)}><FileUp size={17} /> Add new statement</button><button className="button primary" onClick={() => onViewPortfolio(account.id)}><BarChart3 size={17} /> View portfolio</button></>}</div>
       </div>
 
+      {freshness.stale && <div className="account-stale-banner" role="note"><RefreshCw size={18} /><div><strong>This balance may be out of date</strong><span>{freshness.label}. {investmentAccount ? 'Add a recent statement to keep this account accurate.' : account.source === 'manual' ? 'Review the balance and update it if needed.' : 'Refresh its connection to pull in a current balance.'}</span></div>{investmentAccount ? <button className="button secondary" onClick={() => onViewPortfolio(account.id, true)}>Add statement</button> : account.source === 'manual' ? <button className="button secondary" onClick={() => setEditing(true)}>Update account</button> : null}</div>}
+
       <section className="account-detail-metrics">
-        <article><span>{account.account_kind === 'liability' ? 'Amount owed' : 'Current balance'}</span><strong>{money.format(account.balance)}</strong><small>As of {account.as_of_date ?? 'no snapshot yet'}</small></article>
+        <article><span>{account.account_kind === 'liability' ? 'Amount owed' : 'Current balance'}</span><strong>{money.format(account.balance)}</strong><small title={account.last_updated_date ? `Source-of-truth date: ${statementDate(account.last_updated_date)}` : undefined}>{freshness.label}</small></article>
         <article><span>Account type</span><strong>{account.account_type.replaceAll('_', ' ')}</strong><small>{account.institution || 'No institution'}</small></article>
         <article><span>{investmentAccount ? 'Positions' : 'History points'}</span><strong>{investmentAccount ? holdings.length : accountHistory?.points.length ?? 0}</strong><small>{investmentAccount ? `${imports.length} statement${imports.length === 1 ? '' : 's'} imported` : 'Permanent daily snapshots'}</small></article>
         <article><span>{costBasisHoldings.length ? 'Reported cost basis' : 'Data source'}</span><strong>{costBasisHoldings.length ? money.format(costBasis) : account.source}</strong><small>{costBasisHoldings.length ? `${costBasisHoldings.length} of ${holdings.length} positions` : 'Stored locally'}</small></article>

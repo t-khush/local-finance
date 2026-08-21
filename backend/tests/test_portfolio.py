@@ -106,6 +106,24 @@ def test_investment_history_excludes_banks_and_cards():
         history(checking["id"], investment_only=True)
 
 
+def test_account_freshness_ignores_simulated_snapshots():
+    fidelity = account("Fidelity")
+    add_manual_snapshot(
+        fidelity["id"],
+        SnapshotCreate(date="2026-06-30", value=100, source="statement"),
+    )
+    add_manual_snapshot(
+        fidelity["id"],
+        SnapshotCreate(date="2026-08-20", value=125, source="projected"),
+    )
+
+    current = list_accounts()[0]
+
+    assert current["balance"] == 125
+    assert current["as_of_date"] == "2026-08-20"
+    assert current["last_updated_date"] == "2026-06-30"
+
+
 def test_returns_spy_benchmark_history_from_yahoo_adjusted_closes(
     monkeypatch: pytest.MonkeyPatch,
 ):

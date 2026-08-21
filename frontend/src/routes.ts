@@ -1,4 +1,4 @@
-export type View = 'overview' | 'investments' | 'planning' | 'transactions' | 'connections';
+export type View = 'overview' | 'accounts' | 'investments' | 'planning' | 'transactions' | 'connections';
 
 export type AppRoute = {
   view: View;
@@ -14,16 +14,22 @@ export const overviewRoute = (): AppRoute => ({
   statementImportOpen: false,
 });
 
+export const accountsRoute = (): AppRoute => ({
+  ...overviewRoute(),
+  view: 'accounts',
+});
+
 export function parseRoute(pathname: string, search = ''): AppRoute {
   const parts = pathname.split('/').filter(Boolean);
-  if (parts[0] === 'accounts' && parts[1]) {
+  if (parts[0] === 'accounts') {
+    if (!parts[1]) return accountsRoute();
     let accountId: string;
     try {
       accountId = decodeURIComponent(parts[1]);
     } catch {
       return overviewRoute();
     }
-    return { ...overviewRoute(), accountId };
+    return { ...accountsRoute(), accountId };
   }
   if (parts[0] === 'investments') {
     const params = new URLSearchParams(search);

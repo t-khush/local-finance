@@ -142,7 +142,12 @@ def list_accounts() -> list[dict]:
                 (SELECT snapshot_date FROM account_snapshots snapshot
                  WHERE snapshot.account_id = account.id
                  ORDER BY snapshot.snapshot_date DESC, snapshot.recorded_at DESC
-                 LIMIT 1) AS latest_date
+                 LIMIT 1) AS latest_date,
+                (SELECT snapshot_date FROM account_snapshots snapshot
+                 WHERE snapshot.account_id = account.id
+                   AND snapshot.source IN ('manual', 'statement', 'simplefin')
+                 ORDER BY snapshot.snapshot_date DESC, snapshot.recorded_at DESC
+                 LIMIT 1) AS latest_authoritative_date
                FROM accounts account
                WHERE account.active = 1
                ORDER BY account.account_kind, account.name"""
@@ -158,6 +163,7 @@ def list_accounts() -> list[dict]:
             else account["balance"]
         )
         account["as_of_date"] = row["latest_date"]
+        account["last_updated_date"] = row["latest_authoritative_date"]
         accounts.append(account)
     return accounts
 

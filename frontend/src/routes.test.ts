@@ -1,16 +1,19 @@
 import { describe, expect, it } from 'vitest';
 
-import { overviewRoute, parseRoute, routeUrl } from './routes';
+import { accountsRoute, overviewRoute, parseRoute, routeUrl } from './routes';
 
 describe('app routes', () => {
   it('maps main views to stable URLs', () => {
     expect(routeUrl({ ...overviewRoute(), view: 'transactions' })).toBe('/transactions');
     expect(parseRoute('/planning').view).toBe('planning');
+    expect(parseRoute('/accounts')).toEqual(accountsRoute());
+    expect(routeUrl(accountsRoute())).toBe('/accounts');
     expect(parseRoute('/')).toEqual(overviewRoute());
   });
 
   it('round trips account details', () => {
     const route = parseRoute('/accounts/account%201');
+    expect(route.view).toBe('accounts');
     expect(route.accountId).toBe('account 1');
     expect(routeUrl(route)).toBe('/accounts/account%201');
   });

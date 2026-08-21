@@ -112,7 +112,7 @@ or opening another port. See the
 [Hermes transaction tools](integrations/hermes/README.md) for capabilities and
 setup.
 
-Open any account from the Overview and choose **Edit account** to rename it,
+Open any account from **Accounts** and choose **Edit account** to rename it,
 change its institution or type, or record a corrected current balance. Balance
 corrections create a new dated history point. The same dialog contains a
 two-step permanent delete action; deletion also removes that account's local

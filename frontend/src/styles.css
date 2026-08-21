@@ -115,7 +115,9 @@ select:focus, input:focus { border-color: #8d73ff; box-shadow: 0 0 0 3px #8d73ff
 .color-4 { color: #926b19; background: #f6edcf; }
 .account-identity strong, .account-identity span { display: block; }
 .account-identity strong { font-size: 13px; }
-.account-identity span { margin-top: 3px; color: var(--muted); font-size: 10px; text-transform: capitalize; }
+.account-identity span { margin-top: 3px; color: var(--muted); font-size: 10px; }
+.account-identity .account-stale-note { display: block; margin-top: 4px; color: #9a651f; font-size: 9px; font-weight: 650; line-height: 1.35; }
+.account-row.stale { min-height: 76px; }
 .account-bar { height: 6px; border-radius: 99px; background: #efebe6; overflow: hidden; }
 .account-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #8f76ff, #6d4aff); }
 .account-row > strong { text-align: right; font-size: 13px; }
@@ -124,6 +126,12 @@ select:focus, input:focus { border-color: #8d73ff; box-shadow: 0 0 0 3px #8d73ff
 .detail-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
 .detail-back { display: inline-flex; align-items: center; gap: 7px; margin: 0; color: #625a67; font-weight: 700; }
 .detail-actions, .portfolio-actions { display: flex; align-items: center; gap: 10px; }
+.account-stale-banner { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 14px 16px; border: 1px solid #ead29f; border-radius: 13px; color: #76531c; background: #fff8e9; }
+.account-stale-banner > svg { align-self: start; margin-top: 2px; }
+.account-stale-banner div { display: grid; gap: 3px; }
+.account-stale-banner strong { font-size: 12px; }
+.account-stale-banner span { font-size: 10px; line-height: 1.45; }
+.account-stale-banner .button { white-space: nowrap; }
 .account-detail-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
 .account-detail-metrics article { min-height: 125px; display: flex; flex-direction: column; padding: 20px; border-radius: 16px; background: #fff; border: 1px solid #efebe6; box-shadow: 0 4px 18px #4b3e3210; }
 .account-detail-metrics article:nth-child(1) { background: #ebe6ff; }
@@ -362,6 +370,8 @@ td span, td small { margin-top: 2px; color: #9a939d; font-size: 9px; }
   .projection-stats { grid-template-columns: 1fr; }
   .account-detail-metrics { grid-template-columns: 1fr; }
   .detail-toolbar { display: grid; }
+  .account-stale-banner { grid-template-columns: auto minmax(0, 1fr); }
+  .account-stale-banner .button { grid-column: 1 / -1; width: 100%; }
   .detail-actions { justify-content: stretch; }
   .detail-actions .button { flex: 1; }
   .portfolio-actions { display: grid; width: 100%; }

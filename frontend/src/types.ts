@@ -10,6 +10,7 @@ export type Account = {
   balance: number;
   net_worth_value: number;
   as_of_date: string | null;
+  last_updated_date: string | null;
 };
 
 export type HistoryPoint = {
